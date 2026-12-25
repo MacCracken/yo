@@ -19,6 +19,13 @@ yo 8.8.8.8 (dns.google) — 56 bytes
   seq=0  ttl=116  rtt=9.12 ms
 ```
 
+When the machine yo runs on was too busy to let it read replies that had come in time,
+yo says so on stderr, after the summary; what it prints on stdout does not change:
+
+```
+yo: 10.9.9.7: this machine was too busy (or yo was stopped). Replies that came within -W but were read too late: 1; counted as lost: 1. Use a longer -W, or a quieter machine.
+```
+
 Same shape as `ping`, Cyrius-native end to end:
 
 - Per-backend sovereignty: the **Linux backend** uses POSIX `socket()` pragmatically (unprivileged SOCK_DGRAM ICMP with SOCK_RAW fallback), reached through the Cyrius stdlib's syscall wrappers — no libc. The **AGNOS backend** ships and uses sovereign ring-3 syscalls only, with no `socket()` anywhere on that path. See [ADR 0001](docs/adr/0001-per-backend-sovereignty.md).

@@ -6,10 +6,14 @@
 #                                        its status and how long it took to exit after that
 #   yosmoke wake <runs> <yo cmd...>      how soon yo's interval sleep ends at a SIGINT:
 #                                        the median of <runs> runs of cmd
+#   yosmoke busy <stops> <yo cmd...>     run cmd, which must flood and be quiet
+#                                        (-i 0 -q -W 100), stop it <stops> times for
+#                                        150 ms, then end it with a SIGINT
 #
 # One line out: `yosmoke: <mode> exit=<status> ms=<elapsed> kill=<rc> done`. For
 # `sigint`, ms counts from the signal and kill is kill#16's answer; for `time`, kill
-# is 0. Both hold the child's output back until it has exited, because a console
+# is 0; for `busy`, ms is the whole run and kill the last stop's answer. They hold the
+# child's output back until it has exited, because a console
 # line can take longer to draw than the waits being timed. `wake` prints every run's
 # time in microseconds on a line before it, and only `yosmoke: wake unavailable done`
 # on a kernel where yo has no timed wait. A setup failure prints
@@ -21,7 +25,7 @@
 # `yosmoke sigint ...`, and yosmoke, as yo's parent, sends it. Timing -W here
 # too keeps the measurement inside the guest, away from QMP typing and serial
 # polling. In every mode the child's stdout is a pipe that yosmoke waits on, which
-# needs agnos 1.57.8 or later.
+# needs agnos 1.57.8 or later. What the child writes to stderr goes to the console.
 #
 # WHAT `wake` TELLS APART. yo's interval sleep is one epoll_wait#21 that a SIGINT
 # ends, or, without that wait, 50 ms sleep_ms#41 slices with a look at the signalfd
@@ -31,6 +35,11 @@
 # the start of the first slice. A sliced sleep then has some 40 ms left before it
 # looks; the wait answers at once. The clock stops at yo's next output, its summary,
 # so process exit and the console are not in the time.
+#
+# WHAT `busy` MAKES HAPPEN. A flooding yo spends most of its time in the echo's wait,
+# so most stops find it there. Its reply comes in a millisecond or so later, while yo is
+# stopped, and yo reads it when it runs again, 50 ms past its -W: a reply in time, read
+# too late.
 #
 # Build: cyrius build --agnos tests/agnos/yosmoke.cyr build/yosmoke-agnos
 # The smoke builds it and puts it on the image as /bin/yosmoke. It is never built
@@ -131,6 +140,20 @@ fn _ys_spawn_piped(len): i64 {
     return pid;
 }
 
+# Read what the child prints into _ys_out until it has ended, or until that is full.
+# Closes the pipe and returns the byte count.
+fn _ys_collect(): i64 {
+    var kept = 0;
+    var n = sys_read(_ys_rd, &_ys_out, _YS_OUT_CAP);
+    while (n > 0) {
+        kept = kept + n;
+        if (kept == _YS_OUT_CAP) { break; }
+        n = sys_read(_ys_rd, &_ys_out + kept, _YS_OUT_CAP - kept);
+    }
+    sys_close(_ys_rd);
+    return kept;
+}
+
 # The `time` and `sigint` modes: run the child to its end, then print what it printed
 # and the result. With delay >= 0, send it SIGINT after that many milliseconds and
 # count from there. The child must print less than the 4080 bytes a pipe holds before
@@ -145,14 +168,7 @@ fn _ys_run(mode, delay, len): i64 {
         t0 = sys_uptime_ms();
         krc = sys_kill(pid, SIGINT);
     }
-    var kept = 0;
-    var n = sys_read(_ys_rd, &_ys_out, _YS_OUT_CAP);
-    while (n > 0) {
-        kept = kept + n;
-        if (kept == _YS_OUT_CAP) { break; }
-        n = sys_read(_ys_rd, &_ys_out + kept, _YS_OUT_CAP - kept);
-    }
-    sys_close(_ys_rd);
+    var kept = _ys_collect();
     var st = sys_waitpid_block(pid);
     var ms = sys_uptime_ms() - t0;
     sys_write(1, &_ys_out, kept);
@@ -231,18 +247,49 @@ fn _ys_wake(runs, len): i64 {
     return 0;
 }
 
+# The `busy` mode: stop the child `stops` times for 150 ms, let it run for a moment
+# after each, end it with a SIGINT, then print what it printed and the result.
+fn _ys_busy(stops, len): i64 {
+    var t0 = sys_uptime_ms();
+    var pid = _ys_spawn_piped(len);
+    if (pid < 0) { return _ys_fail("spawn"); }
+    sys_sleep_ms(300);                 # yo has started
+    var krc = 0;
+    var i = 0;
+    while (i < stops) {
+        krc = sys_kill(pid, SIGSTOP);
+        sys_sleep_ms(150);
+        sys_kill(pid, SIGCONT);
+        sys_sleep_ms(40);
+        i = i + 1;
+    }
+    sys_kill(pid, SIGINT);
+    var kept = _ys_collect();
+    var st = sys_waitpid_block(pid);
+    var ms = sys_uptime_ms() - t0;
+    sys_write(1, &_ys_out, kept);
+    _ys_report("busy", st, ms, krc);
+    return 0;
+}
+
 # Parse the mode, run the child, report. Returns the process exit status.
 fn main(): i64 {
     args_init();
     if (argc() < 3) {
-        _ys_puts("usage: yosmoke time <cmd...> | sigint <delay_ms> <cmd...> | wake <runs> <cmd...>\n");
+        _ys_puts("usage: yosmoke time <cmd...> | sigint <delay_ms> <cmd...>");
+        _ys_puts(" | wake <runs> <cmd...> | busy <stops> <cmd...>\n");
         return 2;
     }
     var mode = argv(1);
     var first = 2;
     var delay = 0 - 1;
     var runs = 0;
-    if (streq(mode, "wake") == 1) {
+    var stops = 0;
+    if (streq(mode, "busy") == 1) {
+        stops = atoi(argv(2));
+        if (stops < 1) { return _ys_fail("busy: a stop count of 1 or more"); }
+        first = 3;
+    } elif (streq(mode, "wake") == 1) {
         runs = atoi(argv(2));
         if ((runs < 1) || (runs > _YS_WAKE_RUNS_MAX)) { return _ys_fail("wake: a run count of 1..31"); }
         first = 3;
@@ -257,6 +304,7 @@ fn main(): i64 {
     var len = _ys_join(first);
     if (len < 0) { return _ys_fail("command line (empty, or over 127 bytes)"); }
     if (runs > 0) { return _ys_wake(runs, len); }
+    if (stops > 0) { return _ys_busy(stops, len); }
     return _ys_run(mode, delay, len);
 }
 

@@ -34,6 +34,9 @@
 #                  target
 #   load-bearing : SIGINT ends the interval sleep at once: the sleep is one wait on
 #                  the signal, not 50 ms slices (on agnos 1.57.18 or later)
+#   load-bearing : a yo that is stopped while its replies come in says that they came
+#                  in time and were read too late (on agnos 1.57.18 or later), and says
+#                  nothing about a target that does not answer
 #
 # THE SIGINT HELPER. agnos lets only a process's parent, the process itself or
 # init signal it, no console key raises SIGINT, and agnsh has no kill builtin.
@@ -390,6 +393,14 @@ run_cmd "$CMD5" 30
 CMD6="yosmoke wake 9 /bin/yo -c 2 -W 500 -i 2000 -n -s 42 $TARGET"
 run_cmd "$CMD6" 45
 
+# A yo that loses the processor while it waits: stopped eight times for 150 ms at -W
+# 100. Replies that came meanwhile were in time and are read too late, and yo says so on
+# stderr. Against a target that does not answer the same stops say nothing.
+CMD7="yosmoke busy 8 /bin/yo -c 1000000 -W 100 -i 0 -n -q -s 43 $TARGET"
+run_cmd "$CMD7" 45
+CMD8="yosmoke busy 8 /bin/yo -c 1000000 -W 100 -i 0 -n -q -s 44 $UNREACH"
+run_cmd "$CMD8" 45
+
 cleanup; trap - EXIT
 
 # The serial lines a typed command printed: everything after the line that
@@ -402,7 +413,7 @@ ys_field() { segment "$1" | sed -n "s/.*yosmoke: [a-z]* .*$2=\(-\{0,1\}[0-9]*\).
 
 echo ""
 echo "  --- yo output ---"
-for _c in "$CMD" "$CMD2" "$CMD3" "$CMD4" "$CMD5" "$CMD6"; do
+for _c in "$CMD" "$CMD2" "$CMD3" "$CMD4" "$CMD5" "$CMD6" "$CMD7" "$CMD8"; do
     echo "  > $_c"
     segment "$_c" | sed 's/^/    /'
 done
@@ -557,6 +568,34 @@ else
     else
         echo "  INFO: the reply wait ran to -W, ${L_MS} ms after SIGINT (no ring-3 way to cut it short)"
     fi
+fi
+
+# Replies in time, read too late. The kernel stamps a reply as it comes in, so yo
+# knows; it loses no such reply here, so the second number is 0.
+B_MS="$(ys_field "$CMD7" ms)"
+B_LINE="$(segment "$CMD7" | grep -a 'too busy' | head -1)"
+B_N="$(echo "$B_LINE" | sed -n "s/^yo: $TARGET: this machine was too busy (or yo was stopped)\. Replies that came within -W but were read too late: \([0-9]*\); counted as lost: 0\. Use a longer -W, or a quieter machine\..*/\1/p")"
+if [ -z "$B_MS" ] || [ "$(ys_field "$CMD7" kill)" != "0" ]; then
+    fail "stopped run: no result, or a stop failed ($(segment "$CMD7" | grep -a 'yosmoke:' | head -1))"
+elif [ "$SLIRP_ICMP" -ne 1 ]; then
+    echo "  INFO: no replies to read late: this host cannot forward guest ICMP"
+elif segment "$CMD6" | grep -qa "yosmoke: wake unavailable done"; then
+    if [ -z "$B_LINE" ]; then
+        echo "  INFO: this kernel is older than agnos 1.57.18, so yo does not know when a reply came, and says nothing"
+    else
+        fail "stopped run: a kernel older than agnos 1.57.18, and yo claims to know: $B_LINE"
+    fi
+elif [ -n "$B_N" ] && [ "$B_N" -ge 1 ]; then
+    pass "a yo that was stopped says that $B_N replies came in time and were read too late (8 stops)"
+else
+    fail "stopped run: expected one line about replies read too late, got: ${B_LINE:-<none>}"
+fi
+if [ -z "$(ys_field "$CMD8" ms)" ]; then
+    fail "stopped run, no answer: no yosmoke line"
+elif { segment "$CMD3"; segment "$CMD8"; } | grep -qa 'too busy'; then
+    fail "a target that does not answer, and yo blames this machine"
+else
+    pass "...and says nothing about a target that does not answer, stopped or not"
 fi
 
 echo ""

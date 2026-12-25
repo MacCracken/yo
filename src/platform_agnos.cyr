@@ -52,6 +52,7 @@ var _ag_udp_timeout_ms  = 5000;    # the DNS poll loop's deadline
 var _ag_echo_ex = 0 - 1;           # icmp_echo_ex#100 present? -1 not probed yet, 0 no, 1 yes
 var _ag_last_echo_rc  = 0;         # last echo return, for --diag
 var _ag_last_echo_arm = 0;         # which echo it was: 100, 55, or 0 = none this target
+var _ag_echo_called_us = 0;        # the clock just before the last #100, for the reply's arrival
 var _ag_icmp_tx0 = 0;              # net_config#61 ICMP counters when the target began,
 var _ag_icmp_rx0 = 0;              #   so --diag reports what moved during this run
 var _ag_icmp_to0 = 0;              #   rather than totals since boot
@@ -61,6 +62,10 @@ var _ag_epfd = 0 - 1;              # the epoll instance the interval sleep waits
 var _ag_epev[2];                   # 16 B: one epoll_wait record (12 bytes)
 var _AG_EPOLL_ADD   = 1;           # epoll_ctl#20: watch an fd for input
 var _AG_EPOLL_CLEAR = 2;           # epoll_ctl#20: drop every watch of the instance
+
+# A reply that waits this long for yo waits for the processor (platform.cyr, "when a
+# reply reached this machine"). agnos schedules on a 10 ms tick; this is two of them.
+var PLATFORM_LATE_GAP_US = 20000;
 
 # --- ICMP (one-shot icmp_echo bridge) ---
 
@@ -108,11 +113,18 @@ fn platform_icmp_send_to(fd, packed_addr, pkt, pkt_len): i64 {
 # the bound, or, on a kernel without #100, icmp_echo#55 and its fixed ~3 s.
 # Which one is probed once per process (platform_echo_ex_available). Returns
 # the kernel's RTT in ms, or -1 on timeout / NIC down.
+#
+# The clock read stays the last thing before #100. The kernel counts the round trip from
+# inside that call, and from its entry to there nothing can take the processor away
+# (interrupts are off), so a yo held up earlier has a later called_us. #55 needs no
+# clock read: a kernel old enough to need it has no round trip to trust for this.
 fn _ag_echo(): i64 {
     if (_ag_echo_ex < 0) { _ag_echo_ex = platform_echo_ex_available(sys_net_icmp_tx()); }
     if (_ag_echo_ex == 1) {
+        var bound_ms = platform_echo_timeout_ms(_ag_icmp_timeout_ms);
         _ag_last_echo_arm = 100;
-        return sys_icmp_echo_ex(_ag_req_addr, platform_echo_timeout_ms(_ag_icmp_timeout_ms));
+        _ag_echo_called_us = platform_now_us();
+        return sys_icmp_echo_ex(_ag_req_addr, bound_ms);
     }
     _ag_last_echo_arm = 55;
     return sys_icmp_echo(_ag_req_addr);
@@ -143,6 +155,22 @@ fn _ag_icmp_pong(buf, maxlen, ttl_out): i64 {
 fn platform_icmp_recv(fd, buf, maxlen): i64 { return _ag_icmp_pong(buf, maxlen, 0); }
 # Run the echo (#100, or #55) and hand back the synthesised reply; TTL out is a nominal 64.
 fn platform_icmp_recv_ext(fd, buf, maxlen, ttl_out): i64 { return _ag_icmp_pong(buf, maxlen, ttl_out); }
+
+# Nothing to look at: there is no socket, and a second echo would send a second request.
+# Nor is a reply left behind here as one can be in a Linux socket: since agnos 1.57.7 the
+# echo looks at what has come in before it looks at the clock, so a reply that came in
+# time is returned as one even when the caller ran again long after -W.
+fn platform_icmp_look(fd, af, buf, maxlen): i64 { return 0 - 11; }
+
+# When did the reply of the last echo reach this machine? The latest it can have been
+# (but for the gap platform_echo_arrival_us names), on the platform_now_us clock, or a
+# negative value when the kernel cannot say. The echo returns its own round trip,
+# stamped as the reply comes in, so a yo that got no processor time for a while
+# afterwards still learns it.
+fn platform_reply_arrival_us(): i64 {
+    var stamped = platform_echo_stamps(_ag_has_timed_wait(), sys_uptime_us());
+    return platform_echo_arrival_us(_ag_echo_called_us, _ag_last_echo_rc, stamped);
+}
 
 # --- UDP (DNS resolution) ---
 
@@ -305,6 +333,12 @@ fn platform_install_interrupt_watch(): i64 {
     return fd;
 }
 
+# Is this agnos 1.57.18 or later (platform_timed_wait_available)? Asked once per run.
+fn _ag_has_timed_wait(): i64 {
+    if (_ag_timed_wait < 0) { _ag_timed_wait = platform_timed_wait_available(sys_power_source()); }
+    return _ag_timed_wait;
+}
+
 # Point the epoll instance at this target's signalfd, for the interval sleep.
 # Best effort: with no instance the sleep runs in slices. One instance serves the
 # whole run and is left to process exit, because agnos before 1.57.20 never
@@ -312,8 +346,7 @@ fn platform_install_interrupt_watch(): i64 {
 # kernel memory each time. ⚠ Nothing here may run on a kernel without the timed
 # wait (platform_timed_wait_available says why).
 fn _ag_epoll_watch(sigfd): i64 {
-    if (_ag_timed_wait < 0) { _ag_timed_wait = platform_timed_wait_available(sys_power_source()); }
-    if (_ag_timed_wait == 0) { return 0; }
+    if (_ag_has_timed_wait() == 0) { return 0; }
     if (_ag_epfd < 0) { _ag_epfd = sys_epoll_create(); }
     if (_ag_epfd < 0) { return 0; }
     sys_epoll_ctl(_ag_epfd, _AG_EPOLL_ADD, sigfd);

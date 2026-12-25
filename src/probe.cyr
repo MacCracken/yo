@@ -50,6 +50,49 @@ fn probe_reply_is_ours(rx, n, expected_type, seq, ident, raw, verify): i64 {
     return 1;
 }
 
+# Did a reply come within -W, and did this machine then keep yo from reading it until
+# -W had run out? Pure. All four times are on the platform_now_us clock: when the probe
+# was sent, when its -W runs out, when the reply reached this machine and when yo read
+# it. 1 only when all of this holds:
+#   - the arrival is known (not negative), and not before the probe was sent, which
+#     only a wrong clock can say;
+#   - it is not after the deadline: that reply was slow on its way, not here;
+#   - yo read it when -W had run out (at the deadline it has, as in probe_run's loop);
+#   - it had been here for PLATFORM_LATE_GAP_US by then. A reply that comes a moment
+#     before -W runs out is read a moment after it on any machine, busy or not.
+fn probe_read_late(sent_us, deadline_us, arrived_us, read_us): i64 {
+    if (arrived_us < sent_us) { return 0; }
+    if (arrived_us > deadline_us) { return 0; }
+    if (read_us < deadline_us) { return 0; }
+    if (read_us - arrived_us < PLATFORM_LATE_GAP_US) { return 0; }
+    return 1;
+}
+
+# The most frames the last look takes out of the socket. A raw socket holds every ICMP
+# frame of the host, so yo's reply can lie behind others; and on a flooded host there is
+# always one more.
+var PROBE_LAST_LOOK_FRAMES = 64;
+
+# Probe `seq` is over and yo has read no reply: had it come all the same? Looks through
+# what is in the socket now, without waiting, and answers probe_read_late for the reply
+# if it is there. The probe is lost either way; this only tells a busy machine from a
+# silent target. When yo's wait ran its full time the socket is empty here, because
+# the wait looks at it once more as it ends. What is in it came while yo was kept from
+# looking: between the send and the wait, or between two frames.
+fn _probe_last_look(fd, af, rxbuf, rxcap, expected_type, seq, ident, raw, verify, sent_us, deadline_us): i64 {
+    var left = PROBE_LAST_LOOK_FRAMES;
+    while (left > 0) {
+        var n = platform_icmp_look(fd, af, rxbuf, rxcap);
+        if (n < 0) { return 0; }
+        if (probe_reply_is_ours(rxbuf, n, expected_type, seq, ident, raw, verify) == 1) {
+            var arrived = platform_reply_arrival_us();
+            return probe_read_late(sent_us, deadline_us, arrived, platform_now_us());
+        }
+        left = left - 1;
+    }
+    return 0;
+}
+
 # Run the full probe sequence. Returns the process exit code.
 # `banner_parens` is a cstr displayed in parentheses on the banner (the
 # resolved IP for hostname targets, or the reverse-DNS name for literal
@@ -184,8 +227,19 @@ fn probe_run(target_cstr, af, addr_arg, scope_id, banner_parens,
                 var rtt = t1 - t0;
                 stats_record_reply(s, rtt);
                 if (quiet == 0) { output_reply(seq, load64(ttl_slot), rtt); }
+                # Read after -W, this reply still counts, with the time it took yo
+                # to read it. If it had come within -W, that time is this machine's.
+                if (t1 >= deadline_us) {
+                    if (probe_read_late(t0, deadline_us, platform_reply_arrival_us(), t1) == 1) {
+                        stats_record_late(s, 0);
+                    }
+                }
             } else {
                 stats_record_loss(s);
+                if (_probe_last_look(fd, af, rxbuf, rxcap, expected_reply, seq, ident, raw, verify,
+                    t0, deadline_us) == 1) {
+                    stats_record_late(s, 1);
+                }
                 if (quiet == 0) {
                     if (_probe_interrupted == 0) { output_timeout(seq); }
                 }
@@ -212,6 +266,7 @@ fn probe_run(target_cstr, af, addr_arg, scope_id, banner_parens,
     }
 
     output_summary(s);
+    output_late_warning(target_cstr, s);
     if (diag == 1) {
         if (stats_recv(s) == 0) { platform_diag_dump(target_cstr, af); }
     }

@@ -31,6 +31,47 @@ fn _mk_argv(a0, a1, a2, a3, a4, a5, a6, a7): i64 {
     return av;
 }
 
+# How often platform_stamp_arrival_us was wrong or answered, over _stamp_model's cases.
+var _sm_early = 0;
+var _sm_late  = 0;
+var _sm_known = 0;
+
+# Put platform_stamp_arrival_us through a model of the two clocks, in which the reply's
+# true arrival is known. `wall` is what the wall clock is ahead of the monotonic one. A
+# reply comes at 3 s and the clocks are read at 5 s, with a step in the wall clock of
+# every whole microsecond from -1.4 to 1.4 ms, before the reply or after it, and a pause
+# of 0, 0.2 or 0.4 ms between the two reads of a comparison, then and now. The function
+# lets the difference move by 1 ms, and a pause can hide 0.4 ms of a step from it.
+fn _stamp_model(wall): i64 {
+    var step = 0 - 1400;
+    while (step <= 1400) {
+        var after = 0;
+        while (after < 2) {
+            var gap0 = 0;
+            while (gap0 <= 400) {
+                var gap1 = 0;
+                while (gap1 <= 400) {
+                    var stamp = wall + 3000000;
+                    if (after == 0) { stamp = stamp + step; }
+                    var got = platform_stamp_arrival_us(stamp, wall + step + 5000000 - gap1, 5000000, wall - gap0);
+                    if (got >= 0) {
+                        var most = gap0 + gap1;
+                        if (step < 0) { most = most - step; } else { most = most + step; }
+                        _sm_known = _sm_known + 1;
+                        if (got < 3000000) { _sm_early = _sm_early + 1; }
+                        if (got > 3000000 + most) { _sm_late = _sm_late + 1; }
+                    }
+                    gap1 = gap1 + 200;
+                }
+                gap0 = gap0 + 200;
+            }
+            after = after + 1;
+        }
+        step = step + 1;
+    }
+    return 0;
+}
+
 # Build an n-char hostname of 63-char 'x' labels joined by '.', NUL-terminated.
 # n chars encode to n + 2 bytes (each '.' becomes a length byte, plus the
 # leading length byte and the terminator), so 253 chars is the 255-byte limit.
@@ -85,6 +126,13 @@ fn _mk_a_resp(buf, qid, class): i64 {
     store8(buf + o + 10, 0); store8(buf + o + 11, 4);
     store8(buf + o + 12, 127); store8(buf + o + 13, 0); store8(buf + o + 14, 0); store8(buf + o + 15, 1);
     return o + 16;
+}
+
+# Take every frame out of the socket and return how many there were.
+fn _frames_left(fd, buf): i64 {
+    var n = 0;
+    while (platform_icmp_look(fd, 4, buf, 64) > 0) { n = n + 1; }
+    return n;
 }
 
 # Every unit-test group in order; returns the failure count (clamped to 1 below).
@@ -310,6 +358,27 @@ fn main() {
     assert_eq(stats_recv(s3),     0,   "all-lost: recv=0");
     assert_eq(stats_loss_pct(s3), 100, "all-lost: 100%");
     assert_eq(stats_avg_us(s3),   0,   "all-lost: avg=0 (no samples)");
+
+    # A reply read too late is a note beside the counts and changes none of them.
+    var s4 = stats_new();
+    assert_eq(stats_late(s4), 0, "fresh: no reply read too late");
+    assert_eq(stats_late_lost(s4), 0, "fresh: ...and none of those lost");
+    stats_record_loss(s4);
+    stats_record_late(s4, 1);
+    stats_record_reply(s4, 500);
+    stats_record_late(s4, 0);
+    stats_record_late(s4, 0);
+    assert_eq(stats_late(s4), 3, "three replies read too late");
+    assert_eq(stats_late_lost(s4), 1, "one of them counted as lost");
+    assert_eq(stats_sent(s4), 2, "...the sent count is as it was");
+    assert_eq(stats_recv(s4), 1, "...and the received one");
+    assert_eq(stats_max_us(s4), 500, "...and the times");
+    var lbuf = alloc(256);
+    var llen = output_late_warning_to_buf("h", s4, lbuf);
+    store8(lbuf + llen, 0);
+    var lwant = "yo: h: this machine was too busy (or yo was stopped). Replies that came within -W "
+        + "but were read too late: 3; counted as lost: 1. Use a longer -W, or a quieter machine.\n";
+    assert_eq(streq(lbuf, lwant), 1, "the warning names the target and both counts");
 
     # ----- output: us → ms format -----
     test_group("output us→ms format");
@@ -1489,6 +1558,8 @@ fn main() {
         platform_icmp_send_to(fsend, 0x7F000001, fbuf, 8);
         platform_wait_readable(fpa, 0 - 1, 0);
         platform_icmp_recv_ext(fpa, fbuf, 64, fttl);
+        platform_reply_arrival_us();
+        platform_icmp_look(fpa, 4, fbuf, 64);
         platform_sleep_interruptible(0 - 1, 0);
         platform_check_interrupted(0 - 1);
         fi = fi + 1;
@@ -1521,6 +1592,222 @@ fn main() {
     assert_eq(_lx_cmsg_find_ttl(vc, 32), 0, "record running past controllen ignored");
     store64(vc, 20);
     assert_eq(_lx_cmsg_find_ttl(vc, 24), 77, "a whole record still reads");
+
+    # ----- the kernel's receive stamp out of a cmsg buffer -----
+    test_group("receive stamp: the cmsg record");
+
+    # As Linux fills it with both options on: the stamp (32 B), then the TTL (24 B).
+    # Written by offset and number, not through the backend's names, so a wrong
+    # number there fails here: SOL_SOCKET 1, SO_TIMESTAMP 29, IPPROTO_IP 0, IP_TTL 2.
+    var tc = alloc(64);
+    memset(tc, 0, 64);
+    store64(tc, 32); store32(tc + 8, 1); store32(tc + 12, 29);
+    store64(tc + 16, 1767225600); store64(tc + 24, 250000);
+    store64(tc + 32, 20); store32(tc + 40, 0); store32(tc + 44, 2); store32(tc + 48, 57);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 1767225600250001, "seconds and microseconds, rounded up");
+    assert_eq(_lx_cmsg_find_ttl(tc, 56), 57, "the TTL behind the stamp is still found");
+    assert_eq(_lx_cmsg_find_stamp(tc + 32, 24), 0 - 1, "a TTL alone carries no stamp");
+    assert_eq(_lx_cmsg_find_stamp(tc, 0), 0 - 1, "no records, no stamp");
+    assert_eq(_lx_cmsg_find_stamp(tc, 24), 0 - 1, "a stamp cut off by the buffer is none");
+    store64(tc, 24);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 0 - 1, "a record too short for a timeval is no stamp");
+    store64(tc, 32);
+    store32(tc + 12, 35);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 0 - 1, "another option's record is no stamp");
+    store32(tc + 12, 29);
+    store64(tc + 24, 1000000);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 0 - 1, "a million microseconds is no time");
+    store64(tc + 24, 999999);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 1767225601000000, "999999 is, and rounds up into the next second");
+    store64(tc + 24, 0 - 1);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 0 - 1, "nor are negative microseconds");
+    store64(tc + 24, 0);
+    store64(tc + 16, 0 - 1);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 0 - 1, "a time before 1970 is no stamp");
+    # 2^58 * 1000000 is a multiple of 2^64: it would wrap to 0, a stamp from 1970.
+    store64(tc + 16, 1 << 58);
+    assert_eq(_lx_cmsg_find_stamp(tc, 56), 0 - 1, "seconds that would wrap are no stamp");
+
+    # ----- the stamp on yo's own clock -----
+    test_group("receive stamp: onto the monotonic clock");
+
+    # The machine has been up 5 s; the wall clock is WALL ahead of that.
+    var wall = 1767225600000000;
+    assert_eq(platform_stamp_arrival_us(wall + 3000000, wall + 5000000, 5000000, wall), 3000000,
+        "a stamp 2 s old at 5 s of uptime → arrived at 3 s");
+    assert_eq(platform_stamp_arrival_us(wall + 5000000, wall + 5000000, 5000000, wall), 5000000,
+        "stamped at the moment of the read → arrived now");
+    assert_eq(platform_stamp_arrival_us(0 - 1, wall + 5000000, 5000000, wall), PLATFORM_ARRIVAL_UNKNOWN,
+        "no stamp → not known");
+    assert_eq(platform_stamp_arrival_us(wall + 5000001, wall + 5000000, 5000000, wall), PLATFORM_ARRIVAL_UNKNOWN,
+        "a stamp 1 us in the future → not known");
+    assert_eq(platform_stamp_arrival_us(wall + 3000000, 0 - 1, 5000000, wall), PLATFORM_ARRIVAL_UNKNOWN,
+        "no wall clock → not known");
+    # Set forward by 2 s after a stamp at 4.5 s: the age would come out as 2.5 s.
+    assert_eq(platform_stamp_arrival_us(wall + 4500000, wall + 7000000, 5000000, wall), PLATFORM_ARRIVAL_UNKNOWN,
+        "the wall clock was set forward → not known");
+    assert_eq(platform_stamp_arrival_us(wall + 1000000, wall + 3000000, 5000000, wall), PLATFORM_ARRIVAL_UNKNOWN,
+        "the wall clock was set back → not known");
+    assert_eq(platform_stamp_arrival_us(wall + 3000000, wall + 5001000, 5000000, wall), 3000000,
+        "the clocks 1 ms apart: a step after the reply came takes nothing off its arrival");
+    assert_eq(platform_stamp_arrival_us(wall + 3000000, wall + 5001001, 5000000, wall), PLATFORM_ARRIVAL_UNKNOWN,
+        "1 us more is a clock that was set");
+    assert_eq(platform_stamp_arrival_us(wall + 3000000, wall + 4999000, 5000000, wall), 3001000,
+        "1 ms the other way: still two reads");
+    assert_eq(platform_stamp_arrival_us(wall + 3000000, wall + 4998999, 5000000, wall), PLATFORM_ARRIVAL_UNKNOWN,
+        "1 us more that way is a clock that was set");
+    # Stamped 0.4 ms before the read, and 1 ms forward since: no reply comes after it was read.
+    assert_eq(platform_stamp_arrival_us(wall + 5000600, wall + 5001000, 5000000, wall), 5000000,
+        "never later than the read");
+    # A reply 0.5 ms after a -W of 100 ms, read at 150 ms, the clock set 1 ms forward between.
+    var sarr = platform_stamp_arrival_us(wall + 100500, wall + 151000, 150000, wall);
+    assert(sarr >= 100500, "a small step forward makes no reply look earlier than it was");
+    assert_eq(probe_read_late(0, 100000, sarr, 150000), 0, "...and raises no warning for one after -W");
+    # The same against a model of the two clocks: a reply at 3 s, the clocks read at 5 s,
+    # a step of every size the function lets pass, before the reply or after it, and up to
+    # 0.4 ms between the wall clock read and the monotonic one, at both comparisons.
+    # Never early, and never late by more than what is not known. In each of the 18 cases
+    # (9 pairs of pauses, before or after) 2001 steps leave the difference within 1 ms.
+    _stamp_model(wall);
+    assert_eq(_sm_early, 0, "no step within 1 ms makes an arrival early");
+    assert_eq(_sm_late, 0, "...or later than the step and the reads explain");
+    assert_eq(_sm_known, 18 * 2001, "...and 1 ms or less gets an answer each time, more never");
+
+    # The AGNOS echo's own round trip, cut to whole milliseconds, from the clock read
+    # last before the call.
+    assert_eq(platform_echo_arrival_us(7000000, 0, 1), 7001000, "echo: under 1 ms → by 1 ms after the call");
+    assert_eq(platform_echo_arrival_us(7000000, 199, 1), 7200000, "echo: 199 ms and a bit → by 200 ms");
+    assert(platform_echo_arrival_us(7000000, 0 - 1, 1) < 0, "echo: no reply → not known");
+    assert(platform_echo_arrival_us(7000000, 199, 0) < 0, "echo: a kernel that counts ticks → not known");
+    # Sent at 0 with -W 100, held up for 30 ms before the call, answered in 90 ms: that is
+    # 120 ms after the send, past -W, however short the round trip was.
+    var earr = platform_echo_arrival_us(30000, 90, 1);
+    assert_eq(earr, 121000, "echo: a call 30 ms late gives an arrival 30 ms later");
+    assert_eq(probe_read_late(0, 100000, earr, 150000), 0, "...which is after -W, so nothing is said");
+    assert_eq(platform_echo_stamps(1, 5000000), 1, "agnos 1.57.18+ with a microsecond clock stamps replies");
+    assert_eq(platform_echo_stamps(0, 5000000), 0, "an older agnos may not");
+    assert_eq(platform_echo_stamps(1, 0 - 1), 0, "nor one whose timer calibration was refused");
+
+    # ----- in time, but read too late -----
+    test_group("replies read too late: the decision");
+
+    # Sent at 10 s with -W 1000, so -W runs out at 11 s.
+    var lsent = 10000000;
+    var ldead = 11000000;
+    var lgap = PLATFORM_LATE_GAP_US;
+    assert(lgap >= 1000, "a reply may wait a millisecond at least and nothing is said");
+    assert_eq(probe_read_late(lsent, ldead, 10000500, 11300000), 1, "came after 0.5 ms, read 300 ms past -W");
+    assert_eq(probe_read_late(lsent, ldead, 10000500, 10001000), 0, "came and was read in time");
+    # The arrival against the deadline.
+    assert_eq(probe_read_late(lsent, ldead, ldead - 1, 11300000), 1, "came 1 us before -W ran out");
+    assert_eq(probe_read_late(lsent, ldead, ldead, 11300000), 1, "came exactly as -W ran out");
+    assert_eq(probe_read_late(lsent, ldead, ldead + 1, 11300000), 0, "came 1 us after: slow, not kept from yo");
+    # The read against the deadline.
+    assert_eq(probe_read_late(lsent, ldead, 10000500, ldead - 1), 0, "read 1 us before -W ran out");
+    assert_eq(probe_read_late(lsent, ldead, 10000500, ldead), 1, "read exactly as -W ran out: the loop has given up");
+    assert_eq(probe_read_late(lsent, ldead, 10000500, ldead + 1), 1, "read 1 us after");
+    # How long it lay there.
+    assert_eq(probe_read_late(lsent, ldead, ldead - 1, ldead - 1 + lgap - 1), 0,
+        "came just in time and read just too late: any machine");
+    assert_eq(probe_read_late(lsent, ldead, ldead - 1, ldead - 1 + lgap), 1, "...and after the gap: a busy one");
+    # An arrival that is not known, or cannot be.
+    assert_eq(probe_read_late(lsent, ldead, PLATFORM_ARRIVAL_UNKNOWN, 11300000), 0, "arrival not known");
+    assert_eq(probe_read_late(lsent, ldead, lsent - 1, 11300000), 0, "arrived before it was sent: a wrong clock");
+    assert_eq(probe_read_late(lsent, ldead, lsent, 11300000), 1, "arrived in the microsecond of the send");
+    assert_eq(probe_read_late(lsent, ldead, 11300001, 11300000), 0, "arrives after it was read");
+    # A machine that has only just started: a time of -1 is "not known" there too.
+    assert_eq(probe_read_late(0, 1000, PLATFORM_ARRIVAL_UNKNOWN, 300000), 0, "not known, sent at time 0");
+    assert_eq(probe_read_late(0, 1000, 0, 300000), 1, "arrived at time 0");
+
+    # ----- the stamp of a real frame -----
+    test_group("receive stamp: a real frame, and a look that cannot block");
+
+    # A UDP socket that sends to itself: the options and records are the ICMP socket's.
+    var ufd = platform_udp_open();
+    var usa = _lx_sockaddr_in(0x7F000001, 0);
+    sys_bind(ufd, usa, 16);
+    var ulen = alloc(8);
+    store32(ulen, 16);
+    sys_getsockname(ufd, usa, ulen);
+    var ubuf = alloc(64);
+    assert_eq(_lx_enable_timestamp(ufd), 0, "the kernel takes SO_TIMESTAMP");
+    platform_diag_reset();
+    var ut0 = platform_now_us();
+    assert_eq(platform_icmp_look(ufd, 4, ubuf, 64), 0 - 11, "an empty socket: nothing there (-11)");
+    assert((platform_now_us() - ut0) < 5000000, "...said at once");
+    assert_eq(_lx_last_recv_err, 0, "...and --diag hears nothing of it");
+    # The two clocks are read one after the other. A machine that stops yo between them
+    # each time it tries makes the answer "not known", so ask again, 50 times at most.
+    var uat = PLATFORM_ARRIVAL_UNKNOWN;
+    var ut1 = 0;
+    var utry = 0;
+    var ubad = 0;
+    while ((uat < 0) && (utry < 50)) {
+        ut0 = platform_now_us();
+        sys_sendto(ufd, "hello", 5, 0, usa, 16);
+        platform_wait_readable(ufd, 0 - 1, 5000);
+        if (platform_icmp_look(ufd, 4, ubuf, 64) != 5) { ubad = ubad + 1; }
+        uat = platform_reply_arrival_us();
+        ut1 = platform_now_us();
+        utry = utry + 1;
+    }
+    assert_eq(ubad, 0, "the frame is read");
+    assert(uat >= ut0, "it arrived after it was sent");
+    assert(uat <= ut1, "...and before now");
+    # A wall clock that was set an hour forward since the last comparison. The clocks
+    # are compared anew each time, so that costs one answer and not every later one.
+    _lx_clock_offset_us = _lx_clock_offset_us - 3600000000;
+    assert_eq(platform_reply_arrival_us(), PLATFORM_ARRIVAL_UNKNOWN, "the wall clock was set: not known");
+    uat = PLATFORM_ARRIVAL_UNKNOWN;
+    utry = 0;
+    while ((uat < 0) && (utry < 50)) { uat = platform_reply_arrival_us(); utry = utry + 1; }
+    assert(uat >= ut0, "...and known again after that");
+
+    # The last look goes past frames that are not the reply, but not for ever. A busy
+    # machine may deliver the last of these frames after the look, so each count has 50
+    # tries too.
+    var lrest = 0;
+    utry = 0;
+    while ((lrest != 2) && (utry < 50)) {
+        var lfr = 0;
+        while (lfr < PROBE_LAST_LOOK_FRAMES + 2) {
+            sys_sendto(ufd, "not the reply", 13, 0, usa, 16);
+            lfr = lfr + 1;
+        }
+        ubad = ubad + _probe_last_look(ufd, 4, ubuf, 64, ICMP_ECHO_REPLY, 7, 0, 0, 0, 0, 1);
+        lrest = _frames_left(ufd, ubuf);
+        utry = utry + 1;
+    }
+    assert_eq(ubad, 0, "nothing but other frames: nothing found");
+    assert_eq(lrest, 2, "it stopped after PROBE_LAST_LOOK_FRAMES frames");
+    var lrep = alloc(16);
+    icmp_build_echo_request(lrep, 0, 7, lrep, 0);
+    store8(lrep, ICMP_ECHO_REPLY);
+    lrest = 0;
+    utry = 0;
+    while ((lrest != 1) && (utry < 50)) {
+        sys_sendto(ufd, "not the reply", 13, 0, usa, 16);
+        sys_sendto(ufd, lrep, 8, 0, usa, 16);
+        sys_sendto(ufd, "not the reply", 13, 0, usa, 16);
+        ubad = ubad + _probe_last_look(ufd, 4, ubuf, 64, ICMP_ECHO_REPLY, 7, 0, 0, 0, 0, 1);
+        lrest = _frames_left(ufd, ubuf);
+        utry = utry + 1;
+    }
+    assert_eq(ubad, 0, "a reply that came after -W (1 us after boot) says nothing");
+    assert_eq(lrest, 1, "...it was found behind another frame, and the look ended there");
+    # One that was there before -W ran out.
+    var lfound = 0;
+    utry = 0;
+    while ((lfound == 0) && (utry < 50)) {
+        ut0 = platform_now_us();
+        sys_sendto(ufd, "not the reply", 13, 0, usa, 16);
+        sys_sendto(ufd, lrep, 8, 0, usa, 16);
+        platform_sleep_ms(20);
+        lfound = _probe_last_look(ufd, 4, ubuf, 64, ICMP_ECHO_REPLY, 7, 0, 0, 0, ut0, platform_now_us());
+        utry = utry + 1;
+    }
+    assert_eq(lfound, 1, "a reply that lay there for 20 ms when -W ran out is reported");
+    platform_close(ufd);
 
     # ----- P: a literal of the family -4 / -6 rules out -----
     test_group("audit P: literal address family");

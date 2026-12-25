@@ -2,7 +2,55 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-25
+
+### Added
+
+- **yo says so when this machine was too busy to read a reply in time.** A probe is lost
+  when yo has not read its reply by the end of `-W`, and also when the reply had come
+  and yo itself got no processor time to read it. The loss then looked like the
+  network's. Now one line follows the summary, on stderr:
+
+  ```
+  yo: 10.9.9.7: this machine was too busy (or yo was stopped). Replies that came within -W but were read too late: 1; counted as lost: 1. Use a longer -W, or a quieter machine.
+  ```
+
+  What yo counts did not change, nor did anything on stdout or the exit status, and
+  there is no option for it: such a probe is still lost
+  ([ADR 0003](docs/adr/0003-warn-about-a-busy-machine.md)). The first number also takes in
+  replies that yo was waiting for and read late; those count as received, with an RTT
+  longer than `-W`.
+- yo claims this only when the kernel says when the reply came: `SO_TIMESTAMP` on Linux,
+  the echo's own round trip on AGNOS (1.57.18 or later). A reply that came after `-W`
+  does not raise it, but for two rare cases that the ADR names, nor does a stamp that is
+  missing or lies in the future, nor a wall clock that was set meanwhile, nor a reply read
+  within 2 ms of its coming (20 ms on AGNOS). It does not find every case: when the
+  processor goes away before the request has left, the reply does come after `-W`. In
+  floods of 40,000 loopback probes at `-W 1`, on one processor shared with six busy loops,
+  it accounted for 197 to 225 of the 389 to 463 lost.
+- On AGNOS no probe is lost this way, because the kernel looks at what has come in before
+  it looks at the clock. The line there is about replies that were read late.
+
+The cost on Linux, in processor time per probe (the least of 250 alternating runs): 15.09 →
+15.57 us for one answered over loopback, 17.00 → 17.91 us for a lost one, which gets one
+more look at the socket that cannot wait. The default build grows from 173,544 to
+177,856 B, the `CYRIUS_DCE=1` one from 64,304 to 68,616 B.
+
+### Tests and CI
+
+- Unit: 523 → 600 assertions: the decision at its edges, the time stamp read out of the
+  kernel's record and moved to yo's clock, a clock that was set, and the last look, which
+  takes at most 64 frames and does not wait. Fuzz: 22 → 24 invariants. Of 64 mutations
+  of the new code 63 were caught; the last swaps the order of two clock reads, which
+  shows only when yo is stopped between them.
+- Integration: 29 → 44 checks. `tests/integration/busy_host.py` answers for an address of
+  its own and holds yo while the reply comes in, or until long after `-W`: before yo
+  looks at the socket (a debugger stop as the send returns) and in its wait (SIGSTOP). Both
+  families, on raw and on ping sockets, with a late reply and no reply as controls.
+- `scripts/agnos-qemu-smoke.sh` stops a flooding yo eight times for longer than `-W` and
+  expects the line, and expects none for a target that does not answer. 6 mutations of
+  the AGNOS arm and the output, 6 caught. It passes on agnos 1.58.2, and on 1.57.9, where
+  yo must stay silent.
 
 ## [0.9.0] - 2026-12-24
 

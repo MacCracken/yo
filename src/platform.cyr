@@ -1,7 +1,7 @@
 # platform.cyr — platform dispatch shim.
 #
 # TWO backends ship, and this #ifdef is the only seam between them. Each defines
-# the same 27-function platform_* surface; probe.cyr and dns.cyr call that surface
+# the same 29-function platform_* surface; probe.cyr and dns.cyr call that surface
 # and never learn which one they got.
 #
 #   src/platform_linux.cyr   POSIX sockets, reached through the stdlib's sys_*
@@ -137,6 +137,80 @@ fn platform_sleep_rest_ms(rc, left_ms): i64 {
     if (rc > 0) { return 0; }
     if (rc == PLATFORM_WAIT_EINTR) { return 0; }
     return platform_sleep_slice_ms(left_ms);
+}
+
+# --- when a reply reached this machine ---------------------------------------
+#
+# yo cannot count a reply it reads after -W, but it can tell the user when the
+# fault was this machine's: the reply had come in time, and yo got no processor
+# time to read it. That needs the time of ARRIVAL, which only the kernel knows.
+# Each backend asks its own (platform_reply_arrival_us); the arithmetic is here,
+# where the host suite can test it. Both answer the latest time the reply can have
+# come, so that an error makes a reply look later and a warning go missing, not the
+# reverse. Each has one gap in that, named where its function is. A negative answer
+# means "not known".
+#
+# Each backend also says how long a reply may lie there on a machine that is not busy
+# (PLATFORM_LATE_GAP_US): the time its scheduler takes to run a woken process.
+var PLATFORM_ARRIVAL_UNKNOWN = 0 - 1;
+
+# How far wall clock and monotonic clock may move against each other before the
+# difference is a step of the wall clock and not the time between two reads.
+var PLATFORM_CLOCK_STEP_US = 1000;
+
+# Put a kernel receive stamp on the platform_now_us clock. The stamp is on the wall
+# clock, so the difference between the two clocks comes off it. wall_us and mono_us are
+# the clocks read now, in that order, which can only make the difference too small and
+# the arrival too late. offset_us is the difference as it was before the reply came.
+#
+# The kernel slews both clocks together, so the difference holds still until somebody
+# sets the time (or the machine sleeps, which stops only the monotonic one). Then the
+# answer is "not known", as it is for a missing stamp and for one from the future. A
+# change of PLATFORM_CLOCK_STEP_US or less can be a small step all the same, and the
+# reply came before it or after it: the smaller of the two differences gives the later
+# arrival. No reply comes after it was read, so mono_us is the most it can be.
+#
+# The gap: a wall clock that was set back before the reply came and forward by as much
+# after it leaves no trace, and the arrival is too early by that much.
+fn platform_stamp_arrival_us(stamp_us, wall_us, mono_us, offset_us): i64 {
+    if (stamp_us < 0) { return PLATFORM_ARRIVAL_UNKNOWN; }
+    if (stamp_us > wall_us) { return PLATFORM_ARRIVAL_UNKNOWN; }
+    var offset = wall_us - mono_us;
+    var moved = offset - offset_us;
+    if (moved > PLATFORM_CLOCK_STEP_US) { return PLATFORM_ARRIVAL_UNKNOWN; }
+    if (moved < 0 - PLATFORM_CLOCK_STEP_US) { return PLATFORM_ARRIVAL_UNKNOWN; }
+    if (moved > 0) { offset = offset_us; }
+    var arrived = stamp_us - offset;
+    if (arrived > mono_us) { return mono_us; }
+    return arrived;
+}
+
+# The same for the AGNOS echo, which takes the round trip itself and stamps it when
+# the reply comes in, not when the caller runs again. called_us is the clock as yo read
+# it last before the call, not the time of the probe: a yo held up between the two sends
+# its request that much later, and the reply comes that much later too. rtt_ms is cut to
+# whole milliseconds, so the reply came before one more had passed. `stamped` 0 means a
+# kernel whose round trip cannot be trusted for this; a negative rtt_ms, no reply.
+#
+# The gap: the kernel starts to count inside the call, and yo can lose the processor
+# between its clock read and the call. The arrival is then too early by that time, and a
+# reply that came after -W can count as read too late. The line still blames the right
+# side: the round trip alone was within -W, and what came on top was this machine's.
+fn platform_echo_arrival_us(called_us, rtt_ms, stamped): i64 {
+    if (stamped == 0) { return PLATFORM_ARRIVAL_UNKNOWN; }
+    if (rtt_ms < 0) { return PLATFORM_ARRIVAL_UNKNOWN; }
+    return called_us + (rtt_ms + 1) * 1000;
+}
+
+# Does the AGNOS echo stamp a reply as it comes in? Since agnos 1.57.7, on the
+# microsecond clock; before, it counted 100 Hz ticks while it waited, and a tick
+# can be lost. yo cannot see 1.57.7 itself. `timed_wait` is the first later kernel it
+# can tell apart (platform_timed_wait_available, 1.57.18), and uptime_us is
+# uptime_us#95's answer, negative where the kernel has only ticks to count.
+fn platform_echo_stamps(timed_wait, uptime_us): i64 {
+    if (timed_wait != 1) { return 0; }
+    if (uptime_us < 0) { return 0; }
+    return 1;
 }
 
 #ifdef CYRIUS_TARGET_AGNOS

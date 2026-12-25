@@ -4,14 +4,16 @@
 # src/output.cyr to keep this module a pure data structure that the
 # probe loop can drive without touching stdout.
 #
-# Layout (40 B):
+# Layout (56 B):
 #   +0   sent_count : i64
 #   +8   recv_count : i64
 #  +16   min_us     : i64  (STATS_MIN_UNSET sentinel until first reply)
 #  +24   max_us     : i64
 #  +32   sum_us     : i64
+#  +40   late_count : i64  replies that came within -W and were read after it
+#  +48   late_lost  : i64  how many of those are among the lost
 
-var STATS_SIZE      = 40;
+var STATS_SIZE      = 56;
 var STATS_MIN_UNSET = 0 - 1;  # i64 sentinel; no real RTT can be negative.
 
 # A fresh, zeroed accumulator (STATS_SIZE bytes).
@@ -22,6 +24,8 @@ fn stats_new(): i64 {
     store64(s + 16, STATS_MIN_UNSET);
     store64(s + 24, 0);
     store64(s + 32, 0);
+    store64(s + 40, 0);
+    store64(s + 48, 0);
     return s;
 }
 
@@ -46,6 +50,15 @@ fn stats_record_loss(s): i64 {
     return 0;
 }
 
+# Record that a reply came within -W and was read after it. `lost` is 1 when its probe
+# is counted as lost, 0 when as received. A note beside the counts, which it leaves
+# alone: the probe itself is recorded with one of the two calls above.
+fn stats_record_late(s, lost): i64 {
+    store64(s + 40, load64(s + 40) + 1);
+    if (lost == 1) { store64(s + 48, load64(s + 48) + 1); }
+    return 0;
+}
+
 # Probes sent (replied or lost).
 fn stats_sent(s):    i64 { return load64(s); }
 # Replies received.
@@ -56,6 +69,11 @@ fn stats_min_us(s):  i64 { return load64(s + 16); }
 fn stats_max_us(s):  i64 { return load64(s + 24); }
 # Sum of RTTs, us (for the mean).
 fn stats_sum_us(s):  i64 { return load64(s + 32); }
+
+# Replies that came within -W and were read after it.
+fn stats_late(s):      i64 { return load64(s + 40); }
+# How many of those are among the lost.
+fn stats_late_lost(s): i64 { return load64(s + 48); }
 
 # Whole-percent loss. Returns 0 when nothing was sent (the only sane
 # zero — there's no loss to report without samples).

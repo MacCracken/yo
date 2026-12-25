@@ -47,6 +47,56 @@ that would have set them never ran. The specific traps are called out below.
 
 ---
 
+## `yo: …: this machine was too busy`
+
+This line is on stderr, right after the summary of the target it names:
+
+```
+yo 10.9.9.7 — 56 bytes
+  seq=0  timeout
+1 sent · 0 received · 100% loss
+yo: 10.9.9.7: this machine was too busy (or yo was stopped). Replies that came within -W but were read too late: 1; counted as lost: 1. Use a longer -W, or a quieter machine.
+```
+
+**For those replies the network is not at fault.** They were here in time, and yo got no
+processor time to read them before `-W` had run out. That happens on a machine with more work than
+processors, in a container or a virtual machine with a tight CPU limit, and to a yo that
+was stopped for a while (Ctrl-Z, a debugger). Two numbers follow:
+
+- **how many replies came within `-W` and were read after it.** The kernel says when a
+  reply came; yo does not guess it from the time that has passed.
+- **how many of those count as lost.** yo had not looked at the socket again before `-W`
+  ran out, so the probe is a `timeout` line and part of the loss, as it always was. The
+  others came while yo was waiting for them, and count as received. Their `rtt=` is the
+  time until yo read them, so it is longer than `-W` and says nothing about the path.
+
+What to do: give `-W` more room than the pauses this machine makes (the `max` of the
+summary gives an idea of them), or run yo where it gets the processor. A higher
+priority (`nice`) does the same where you may set one.
+
+The line needs no `--diag`, and `-q` leaves it in. It is never on stdout, and the counts
+and the exit code are the same with it as without.
+
+**No line does not prove that the machine kept up.** yo is silent when it cannot be sure:
+
+- it lost the processor before its request had left, so the reply really came after `-W`.
+  On one processor shared with six busy loops, a flood at `-W 1` lost some 400 of 40,000
+  probes, and the line accounted for about half of them;
+- yo read the reply within 2 ms of its coming (20 ms on AGNOS), which is not a pause;
+- the wall clock was set by more than 1 ms, or the machine slept, between the reply and
+  the reading. On Linux the kernel's time stamp is on the wall clock;
+- on Linux, at the very start of a run: the kernel begins to stamp what comes in a
+  moment after the first program has asked for it;
+- on an agnos older than 1.57.18, always (§ `-W` on the AGNOS backend).
+
+A line for a reply that really came after `-W` takes one of two rare accidents:
+[ADR 0003](../adr/0003-warn-about-a-busy-machine.md) names them.
+
+With `--diag` the block of a run that lost every probe this way ends in
+`last recv: no error recorded`: yo's wait never ran out, because it never began.
+
+---
+
 ## LINUX branch
 
 The Linux backend (`src/platform_linux.cyr`) opens an unprivileged
@@ -355,6 +405,22 @@ apply:
   then says `this kernel has no icmp_echo_ex#100 … so -W was not applied`, and
   the echo line reads `icmp_echo #55`. Raising `-W` there is wasted effort.
 
+The echo also says when a reply came, even to a yo that was not running then. It takes
+the round trip itself as the reply comes in, so yo can tell a reply that was in time from
+the moment it read it, and prints the `this machine was too busy` line when they lie on
+either side of `-W`. No such reply is lost on AGNOS: the kernel looks at what has come
+before it looks at the clock, so "counted as lost" is 0 there. Round trips before agnos
+1.57.7 were counted in ticks and could come out short; yo cannot see that release, so it
+believes them from 1.57.18, the first later one it can tell apart, and on a boot with
+`uptime_us`#95. Elsewhere it does not print the line.
+
+yo adds that round trip to a clock read just before the call, so when it was held up
+earlier, with the request still to go out, the reply counts as later by that much. One gap
+is left. When yo loses the processor between that read and the call, the reply looks
+earlier than it was, and the line can appear for one that came after `-W`. It is right
+about the cause even then: the round trip alone was within `-W`, and this machine added
+the rest.
+
 Two related consequences of the same contract, worth knowing before you read them
 as bugs:
 
@@ -414,7 +480,10 @@ and `/bin/yosmoke` (its helper), types the probes at the shell over QMP
 - `yo -c 2 -W 500 -i 0 -n --diag 192.0.2.1`, timed in the guest. It is the
   capture above, and the smoke asserts its counter lines and verdict;
 - runs that a SIGINT ends, in the interval sleep and in a reply wait. `yosmoke`
-  sends it, as yo's parent.
+  sends it, as yo's parent;
+- a flood that `yosmoke` stops eight times for longer than `-W`, which must end in the
+  `this machine was too busy` line, and the same against an address that does not answer,
+  which must not.
 
 The empty-address failure case is printed on every run, so there is no need to
 point the default target at one. (The `ttl=` an AGNOS run prints is always
@@ -442,4 +511,6 @@ this guide applies to the machine running QEMU, not to the guest.
 - [`../adr/0002-focused-kernel-icmp-syscall.md`](../adr/0002-focused-kernel-icmp-syscall.md)
   — why the kernel's echo is a focused one-shot primitive, what that costs, and
   (§ Update) how `icmp_echo_ex`#100 gave `-W` back.
+- [`../adr/0003-warn-about-a-busy-machine.md`](../adr/0003-warn-about-a-busy-machine.md)
+  — why a reply read too late does not count, and why yo says so.
 - [`getting-started.md`](getting-started.md) — build and test.

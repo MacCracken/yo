@@ -1,6 +1,6 @@
 # yo — Roadmap
 
-> **Status**: Active | **Last updated**: 2026-12-24 (0.9.0: the aarch64 and monotonic-clock items shipped)
+> **Status**: Active | **Last updated**: 2026-12-25 (0.10.0: the busy-machine item of 0.10.x decided and done)
 >
 > The plan from here to v1.0, then the trigger-gated backlog after it. Shipped work
 > is not listed: its record is [`CHANGELOG.md`](../../CHANGELOG.md), and the audit
@@ -27,7 +27,8 @@ reaches no program, and an ordinary signal cannot end a reply wait.
 
 What is left before 1.0 is three bands: two pieces of evidence for the AGNOS
 backend; Linux resolver gaps and diagnostics (0.9.x); and a set of behaviour
-decisions to make before the surface is frozen (0.10.x).
+decisions to make before the surface is frozen (0.10.x). The numbers name the bands,
+not an order: 0.10.0 made the first of those decisions while 0.9.x was still open.
 
 ---
 
@@ -86,11 +87,10 @@ format as the 1.0 contract.
 - [ ] **`-W` / `-i` units.** They are milliseconds, where iputils uses seconds
       (with fractions). Keep milliseconds and document it loudly, or accept
       iputils' form.
-- [ ] **A reply that is in the socket when `-W` runs out.** yo reads the clock before
-      it looks at the socket, so a probe counts as lost when yo itself got no CPU for
-      longer than `-W`, even though the reply had come. A flood of 65,540 loopback
-      probes at `-W 200`, on the aarch64 build under qemu on a busy machine, lost up
-      to 25 that way. Decide whether one last look at the socket should count it.
+- [x] **A reply that is in the socket when `-W` runs out.** Decided and done
+      (0.10.0): the probe stays lost, and yo says on stderr that this machine was
+      too busy to read a reply that had come in time. The why is in
+      [ADR 0003](../adr/0003-warn-about-a-busy-machine.md).
 - [ ] **Interval semantics.** `-i` is the delay after the reply wait, so a lost probe
       costs `-W` + `-i` (2 s at the defaults; iputils takes 1 s). The alternative
       is send-to-send pacing.
@@ -110,8 +110,8 @@ format as the 1.0 contract.
       leave it to the supervisor's SIGKILL.
 - [ ] **The missing-resolv.conf default.** yo falls back to 1.1.1.1; glibc and musl
       use 127.0.0.1, and so does taar's own resolver on Linux since its 0.8.2.
-- [ ] **Release build flags.** `CYRIUS_DCE=1` strips dead code: 64,304 B against
-      173,544 B for the default build. Decide whether releases ship the DCE build,
+- [ ] **Release build flags.** `CYRIUS_DCE=1` strips dead code: 68,616 B against
+      177,856 B for the default build. Decide whether releases ship the DCE build,
       which settles the size criterion below.
 - [ ] **Freeze.** Write the CLI flags, output lines, exit codes and `--diag` keys
       down as the 1.0 contract (a `docs/` page that tests are held to), then run the
@@ -140,7 +140,7 @@ Ship 1.0 when all of these are true.
 - [ ] **0.10.x decisions made and the surface frozen.**
 - [ ] **Binary size**: no larger than the system `ping` (iputils 155,160 B). The old
       "≤ 30 KB after DCE" was an unmeasured guess and is withdrawn. Today's default
-      build (173,544 B) fails this; the DCE build (64,304 B) passes.
+      build (177,856 B) fails this; the DCE build (68,616 B) passes.
 - [ ] **Wall clock**: at or under iputils' per-invocation time. 0.6.0 measured yo at
       381 µs against 458 µs; re-measure on the freeze candidate.
 - [ ] **A P(-1) pass on the freeze candidate**, filed in `docs/audit/`.

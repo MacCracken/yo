@@ -4,7 +4,8 @@
 # reproduces exactly. Each round feeds random or structured-random input to:
 #   DNS:     _dns_skip_name, _dns_decode_name, the A / AAAA / PTR parsers,
 #            _dns_question_matches, _dns_resolv_conf_nameserver, _dns_encode_qname
-#   ICMP:    probe_reply_is_ours, _lx_strip_ipv4_header, _lx_cmsg_find
+#   ICMP:    probe_reply_is_ours, _lx_strip_ipv4_header, _lx_cmsg_find,
+#            _lx_cmsg_find_stamp
 #   address: ipv6_parse_ex, output_ipv6_to_buf
 # and checks an invariant on each result (bounded lengths, NUL placement, canary
 # bytes past every output buffer untouched). Run it as `cyrius fuzz`, and as
@@ -223,6 +224,16 @@ fn fuzz_main(): i64 {
         if (fz_below(2) == 0) { store64(ctl, 16 + fz_below(48)); }
         var cv = _lx_cmsg_find(ctl, fz_below(65), fz_below(3), fz_below(60));
         fz_check((cv >= 0) && (cv <= 255), round, 20);
+        # A stamp record with random fields, in a buffer that may end inside it: -1, or
+        # a time that did not wrap.
+        store32(ctl + 8, _LX_SOL_SOCKET);
+        store32(ctl + 12, _LX_SO_TIMESTAMP);
+        if (fz_below(2) == 0) { store64(ctl + 24, fz_below(2000000)); }
+        if (fz_below(2) == 0) { store64(ctl + 16, load64(ctl + 16) & 0x3FFFFFFFFFF); }
+        var csl = fz_below(65);
+        var cs = _lx_cmsg_find_stamp(ctl, csl);
+        fz_check((cs == 0 - 1) || ((cs > 0) && (cs <= 0xFFFFFFFFFF * 1000000 + 1000000)), round, 23);
+        fz_check((cs == 0 - 1) || (csl >= 32), round, 24);
 
         round = round + 1;
     }

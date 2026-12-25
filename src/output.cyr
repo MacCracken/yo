@@ -267,6 +267,39 @@ fn output_summary(s): i64 {
     return 0;
 }
 
+# Append the cstr `s` to buf at `pos`. Returns the new end.
+fn _output_append(buf, pos, s): i64 {
+    var n = strlen(s);
+    memcpy(buf + pos, s, n);
+    return pos + n;
+}
+
+# The line about replies that came within -W and were read after it, for `target` with
+# the counts in `s`, as bytes in buf. Returns its length. buf must hold the target and
+# 256 bytes more (the words take 165, the two counts at most 19 each).
+fn output_late_warning_to_buf(target, s, buf): i64 {
+    var p = _output_append(buf, 0, "yo: ");
+    p = _output_append(buf, p, target);
+    p = _output_append(buf, p, ": this machine was too busy (or yo was stopped). ");
+    p = _output_append(buf, p, "Replies that came within -W but were read too late: ");
+    p = p + fmt_int_buf(stats_late(s), buf + p);
+    p = _output_append(buf, p, "; counted as lost: ");
+    p = p + fmt_int_buf(stats_late_lost(s), buf + p);
+    return _output_append(buf, p, ". Use a longer -W, or a quieter machine.\n");
+}
+
+# Say on stderr that this machine kept yo from reading replies that had come in time.
+# Prints nothing when there were none. Never on stdout: the summary there is what
+# scripts read, and its counts are right as yo counts. It goes out in one write, so
+# that output of another process cannot land in the middle of the line.
+fn output_late_warning(target, s): i64 {
+    if (stats_late(s) == 0) { return 0; }
+    var buf = alloc(strlen(target) + 256);
+    if (buf == 0) { return 0; }
+    sys_write(2, buf, output_late_warning_to_buf(target, s, buf));
+    return 0;
+}
+
 # --- first-fail diagnostics (--diag) ----------------------------------
 #
 # Printed only when `--diag` was passed AND the target ended at 100% loss

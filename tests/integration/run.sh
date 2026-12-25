@@ -2,8 +2,9 @@
 # tests/integration/run.sh — end-to-end checks that need a network namespace.
 #
 # What the unit suite cannot reach: the SOCK_RAW fallback, real Ctrl-C delivery,
-# a multi-target run, RSS over a long run, and DNS end to end. Each check names
-# the 0.7.2 audit finding it pins (docs/audit/2026-11-08-audit.md).
+# a multi-target run, RSS over a long run, DNS end to end, and a machine too busy to
+# let yo read a reply. A letter in front of a check names the 0.7.2 audit finding it
+# pins (docs/audit/2026-11-08-audit.md).
 #
 # Builds yo fresh into build/yo-integration on every run (set YO=<binary> to
 # test another build instead, e.g. an older release for a before/after), then
@@ -12,8 +13,8 @@
 #   - `unshare -r -n -m` where unprivileged user namespaces are allowed;
 #   - else `sudo -n unshare -n -m` (GitHub's Ubuntu 24.04 runners restrict
 #     unprivileged user namespaces through AppArmor).
-# Inside, ping_group_range denies SOCK_DGRAM, so yo takes the SOCK_RAW
-# fallback; a dummy interface gives a black-hole address (10.9.9.2, fd00::2);
+# Inside, ping_group_range denies SOCK_DGRAM until the last few checks, so yo takes
+# the SOCK_RAW fallback; a dummy interface gives a black-hole address (10.9.9.2, fd00::2);
 # /etc/resolv.conf is bind-mounted to point at tests/integration/fake_dns.py on
 # 127.0.0.1:53, and 1.1.1.1 (yo's fallback resolver) is a trap that logs any
 # query it gets.
@@ -207,6 +208,62 @@ check "I: ...and nothing went to the 1.1.1.1 fallback" [ ! -s "$W/trap.log" ]
 printf 'search test\n' > "$W/resolv.conf"
 "$YO" -4 -c 1 -W 200 plain.test >/dev/null 2>&1
 check "I: a resolv.conf naming no server still falls back to 1.1.1.1" [ -s "$W/trap.log" ]
+
+# --- a busy machine: replies that came within -W and were read after it ---
+# busy_host.py answers for 10.9.9.7 and fd00::7, in time or late, and keeps yo from
+# running meanwhile. yo says so in one line on stderr, and only when the reply was in
+# time; stdout and the exit status know nothing of it.
+#
+# busy ADDR HOLD REPLY [YO-ARG...] runs one such case and leaves yo's output in $W/out
+# and $W/err and its exit status in $rc.
+busy() {
+    local addr="$1" hold="$2" reply="$3"; shift 3
+    python3 -I "$HERE/busy_host.py" --iface d0 --target "$addr" --hold "$hold" --reply "$reply" \
+        -- "$YO" -n "$@" > "$W/out" 2> "$W/err"; rc=$?
+}
+# too_late ADDR LOST: the line yo prints for one reply read too late.
+too_late() { echo "yo: $1: this machine was too busy (or yo was stopped). Replies that came within -W but were read too late: 1; counted as lost: $2. Use a longer -W, or a quieter machine."; }
+# lost / received: yo's stdout and exit status are those of one probe that was.
+lost()     { [ "$rc" -eq 1 ] && grep -qx '  seq=0  timeout' "$W/out" && grep -qx '1 sent · 0 received · 100% loss' "$W/out"; }
+received() { [ "$rc" -eq 0 ] && grep -qE '^  seq=0 .*rtt=' "$W/out" && grep -q '^1 sent · 1 received · 0% loss · ' "$W/out"; }
+# warned ADDR HOLD LOST: a reply in time, and yo held. yo must say so, and nothing
+# else. It has three tries: yo reads two clocks one after the other to tell when the
+# reply came, and is silent if this machine really is so busy that it was stopped
+# between them each of the eight times it tried.
+warned() {
+    local n
+    for n in 1 2 3; do
+        busy "$1" "$2" intime
+        [ "$(cat "$W/err")" = "$(too_late "$1" "$3")" ] && return 0
+    done
+    return 1
+}
+shown() { echo "        exit status $rc, output:"; cat "$W/out" "$W/err" | sed 's/^/        | /'; }
+busy_checks() {      # busy_checks NAME: the cases of both families, on the socket yo gets now
+    local fam addr said
+    for fam in 4 6; do
+        if [ "$fam" = 4 ]; then addr=10.9.9.7; else addr=fd00::7; fi
+        if warned "$addr" send 1 && lost; then ok "busy, $1 v$fam: held after the send: lost, and yo says the reply was here"
+        else bad "busy, $1 v$fam: held after the send: lost, and yo says the reply was here"; shown; fi
+        if warned "$addr" wait 0 && received; then ok "busy, $1 v$fam: held in the wait: received, and yo says it was read too late"
+        else bad "busy, $1 v$fam: held in the wait: received, and yo says it was read too late"; shown; fi
+        said=""
+        busy "$addr" send late;  { [ ! -s "$W/err" ] && lost; }     || said="$said; held after the send"
+        busy "$addr" wait late;  { [ ! -s "$W/err" ] && received; } || said="$said; held in the wait"
+        # Not held, yo has given up by then, unless this machine really holds it up.
+        busy "$addr" no   late;  { [ ! -s "$W/err" ] && { lost || received; }; } || said="$said; not held"
+        busy "$addr" send never; { [ ! -s "$W/err" ] && lost; }     || said="$said; no reply at all"
+        check "busy, $1 v$fam: yo is silent about a reply after -W, and about none$said" [ -z "$said" ]
+    done
+}
+busy_checks raw
+warned_q() { local n; for n in 1 2 3; do busy 10.9.9.7 send intime -q 10.9.9.2; [ -s "$W/err" ] && return 0; done; return 1; }
+check "busy: with -q too, one line, for the target it is about" bash -c '[ "$1" = "$2" ]' _ "$(warned_q; cat "$W/err")" "$(too_late 10.9.9.7 1)"
+check "a silent target and an answering one leave stderr empty" [ -z "$("$YO" -n -c 3 -i 0 -W 100 10.9.9.2 fd00::2 2>&1 >/dev/null; "$YO" -n -c 50 -i 0 -W 60000 127.0.0.1 ::1 2>&1 >/dev/null)" ]
+# Last, because it cannot be undone here: ping sockets for group 0.
+echo '0 0' > /proc/sys/net/ipv4/ping_group_range
+check "yo gets a ping socket now" grep -q 'SOCK_DGRAM' <<<"$("$YO" -q -n -c 1 -W 200 --diag 10.9.9.2 2>&1)"
+busy_checks ping
 
 echo "integration: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
