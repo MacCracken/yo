@@ -4,6 +4,112 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
+yo moves to cyrius 6.7.24 and taar 0.10.0. The Linux backend no longer holds any
+syscall number, so its aarch64 build works, and the AGNOS backend gets a
+microsecond clock and an interval sleep that a signal ends at once.
+
+### Changed
+
+- **An IPv4 octet with a leading zero is no longer an address.** yo read
+  `127.0.0.010` as 127.0.0.10; iputils `ping` reads the same text as octal and
+  pings 127.0.0.8. yo now treats such text as a host name and asks the resolver,
+  as it does for any other name. If the resolver does not know it, yo exits with 2.
+  systemd-resolved accepts the form and answers with the decimal reading; the
+  banner then shows the address it gave. The rule is taar's, whose parser has
+  refused leading zeros since 0.8.2; yo comes from 0.6.2. It holds in the other two
+  places yo reads an IPv4 address: the tail of an IPv6 literal (`::ffff:010.1.1.1`)
+  and a `nameserver` line, where a leading zero makes the server unusable. A file
+  that names only unusable servers fails closed, as before.
+- **RTTs on AGNOS show fractions of a millisecond.** The clock is now
+  `sys_clock_monotonic_ns`, which reads `uptime_us`#95 and counts microseconds; it
+  was `uptime_ms`#40, so every RTT was a whole millisecond and a LAN reply printed
+  `0.00 ms`. RTTs print to 0.01 ms, as on Linux: in the QEMU smoke the gateway now
+  answers in, for example, 0.20 and 0.98 ms. On a boot whose timer calibration the
+  kernel refused, the clock falls back to #40.
+- **The interval sleep on AGNOS is one wait, not slices.** It is a timed
+  `epoll_wait`#21 on the SIGINT signalfd, so a SIGINT ends it at once and yo is
+  not woken every 50 ms to look. Signalled near the start of a sleep in the QEMU
+  smoke, yo answers after 0.2 ms (the median of nine signals); 0.8.0, signalled the
+  same way, took 41 to 50 ms in three smoke runs. agnos has had that wait since
+  1.57.17. yo asks for it only from 1.57.18, the first kernel it can tell apart
+  (`power_source`#114 answers there), and keeps the 50 ms slices on anything older.
+
+### Fixed
+
+- **The aarch64 Linux build works.** `src/platform_linux.cyr` called the kernel by
+  x86_64 number. An `--aarch64` build was clean and then wrong: the signal-mask
+  call ran `removexattr` and the `signalfd4` call ran `pkey_alloc`, so the
+  Ctrl-C watch never worked. Run under `qemu-aarch64`, 0.8.0 fails its unit suite
+  and 4 of its 28 integration checks, all four about Ctrl-C. All 26 calls now go
+  through the stdlib's `sys_*` wrappers. The clock is the stdlib's too
+  (`sys_clock_monotonic_ns`, in the `syscalls` module yo already has), so `chrono`
+  did not have to be added for it. Releases are still x86_64 only.
+
+### Removed
+
+- The stack-byte workaround for writing a newline (`_emit_lf` and its copies).
+  A `"\n"` literal is a newline.
+
+### Tests and CI
+
+- Unit: 505 → 523 assertions. New are the leading zeros, the choice between the
+  timed wait and the slices, what the interval sleep does with each answer of that
+  wait, and the unit of the clock. 14 mutations of the new code, 14 caught.
+- Integration: 28 → 29 checks. `YO_ARCH=aarch64` runs them all on the aarch64
+  build under `qemu-aarch64`.
+- The integration checks that sample or signal a running yo now wait for what it has
+  done (CPU time used, a line printed). They waited half a second or a second, and on
+  a busy machine yo, or the qemu under it, may still be starting then. The memory
+  check then measured qemu's own start: on the aarch64 build it failed 3 of 25 times
+  under load, and in its new form 0 of 25. It and the two timed Ctrl-C checks also
+  fail now when there is no yo running; they passed.
+- The sequence-wrap check runs with `-W 5000`, not 200, because yo counts a probe as
+  lost when it gets no CPU for longer than `-W`. The check that `-4 ::1` is
+  refused within 500 ms tries up to 20 times, since a slow start is in that time too.
+- The AGNOS smoke has two new checks. At least one RTT must not be a whole
+  millisecond. And a SIGINT must end the interval sleep at once: `yosmoke`, the
+  smoke's helper, sends it about 5 ms into the sleep, where a sleep in 50 ms slices
+  still has some 40 ms to go, and takes the median of nine such runs. On agnos before
+  1.57.18, where yo does sleep in slices, the smoke says so and leaves that check out.
+- Nine mutations of the AGNOS arm each turn the smoke red. Four of them put the sleep
+  back into slices, and only the second new check catches those: no epoll watch, no
+  `epoll_wait`, one with a timeout of 0, and never using the timed wait. The other
+  five are an epoll instance that watches nothing, an `epoll_wait` without a timeout,
+  no interval sleep at all, the #40 clock, and the echo always on #55.
+- The smoke's timed runs no longer count the time the console takes to draw yo's
+  output. With it, the `-W` run was over its check's 1700 ms limit in 5 of 9 runs on
+  a busy host; without it, 25 runs on a less busy one took 1034 to 1374 ms. A SIGINT
+  in the interval sleep, whose check allows 400 ms, seemed to take 327 to 545 ms on
+  agnos 1.57.9 (one run of 0.8.0, two of 0.9.0). Without the console it took 50 ms in
+  a run of 0.8.0 and 30 ms in one of 0.9.0.
+- CI has a new leg that runs the unit suite and the integration checks on the
+  aarch64 build, and a new step that refuses a bare `syscall(` in `src/`.
+- CI and the release workflow download the toolchain installer to a file, with
+  retries, and then run it. They piped `curl` into `sh`, where a failed download is
+  an empty script and passes.
+
+### Toolchain and dependencies
+
+- cyrius 6.7.18 → **6.7.24**. taar 0.6.2 → **0.10.0**, whose functions carry a
+  `taar_` prefix: yo calls `taar_ipv4_parse`. `cyrius.lock` was written from an
+  empty `lib/`; it goes from 29 files to 31 (`alloc_scope` and `mmap` are new, both
+  pulled in by the stdlib).
+- Size: Linux 205,104 → 173,544 B by default and 86,320 → 64,304 B with
+  `CYRIUS_DCE=1`; AGNOS 215,968 → 190,664 B and 88,992 → 64,944 B.
+- Speed, 0.8.0 → 0.9.0, fastest of 12 alternating runs of each benchmark on a busy
+  host: `icmp_checksum` 64 B 241 → 154 ns, `icmp_build_echo_request` 478 → 205 ns,
+  IPv4 parse 137 → 80 ns, IPv6 parse 799 → 430 ns, address formatting
+  209 → 104 ns, reply acceptance 254 → 168 ns, PTR parse with the host-name check
+  410 → 229 ns, question check 289 → 129 ns.
+
+### Documentation
+
+- `docs/guides/diagnosing-no-reply.md` still said the `icmp socket` line is wrong
+  on IPv6. That was fixed in 0.7.2, and the guide now says so.
+- ADRs 0001 and 0002 each have an update for this release.
+
 ## [0.8.0] - 2026-11-08
 
 The three AGNOS items of roadmap 0.8.x. Each uses kernel surface agnos 1.56.48

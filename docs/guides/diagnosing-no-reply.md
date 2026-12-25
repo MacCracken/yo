@@ -51,9 +51,9 @@ that would have set them never ran. The specific traps are called out below.
 
 The Linux backend (`src/platform_linux.cyr`) opens an unprivileged
 `AF_INET` / `SOCK_DGRAM` / `IPPROTO_ICMP` socket and falls back to `SOCK_RAW`
-(`platform_icmp_open`, `platform_linux.cyr:86-100`). Everything is raw syscall
-numbers — `_LX_SYS_SOCKET=41`, `_LX_SYS_SENDTO=44`, `_LX_SYS_RECVMSG=47`. There is
-no libc in the path to blame.
+(`platform_icmp_open`). Every call goes through a cyrius stdlib wrapper
+(`sys_socket`, `sys_sendto`, `sys_recvmsg`), which is the kernel call and nothing
+more. There is no libc in the path to blame.
 
 ### Worked example — a real capture
 
@@ -77,7 +77,7 @@ is a network answer, not a yo answer.
 
 ### The four questions, in order
 
-`platform_diag_dump` (`platform_linux.cyr:534-596`) answers them in this sequence:
+`platform_diag_dump` (`src/platform_linux.cyr`) answers them in this sequence:
 
 | Line | Rules out | Rules in |
 |---|---|---|
@@ -128,24 +128,21 @@ sudo setcap cap_net_raw+ep ./build/yo
 
 That is how distro `ping` ships. It also survives the sysctl being `0 0`.
 
-> **Trap — this line lies on the IPv6 path.** `_lx_icmp_mode` is set only by
-> `platform_icmp_open` (`platform_linux.cyr:90`, `:96`).
-> `platform_icmp6_open` (`:278`) never touches it, so it stays at
-> `_LX_ICMP_MODE_NONE` and a `-6` probe reports `never opened` even when the v6
-> socket opened fine. A real capture from this host:
+> **On a build older than 0.7.2, this line lies on the IPv6 path.** Only the IPv4
+> open recorded which socket it got, so a `-6` probe reported `never opened` even
+> when the v6 socket opened fine. There, ignore the `icmp socket` line on a `-6`
+> run and read `last sendto`. Since 0.7.2 both families record it. A capture from
+> a host with no route to `2001:db8::1`, where the send returned
+> `-101 ENETUNREACH`:
 >
 > ```
 >   --- diag: no reply from 2001:db8::1 (IPv6) ---
 >   backend         : linux (POSIX socket)
->   icmp socket     : never opened
+>   icmp socket     : SOCK_DGRAM (unprivileged)
 >   ping_group_range: 0 2147483647
 >   last sendto     : -101
 >   last recv       : no error recorded
 > ```
->
-> The socket opened — exit was 1, not 2, and the probe reached `sendto`, which
-> returned `-101 ENETUNREACH` because this host has no route to `2001:db8::1`.
-> On a `-6` run, ignore the `icmp socket` line and read `last sendto`.
 
 ---
 
@@ -199,11 +196,11 @@ and `errno.h`; the sign is yo's, the magnitude is the kernel's.
 check `ip -6 route` before suspecting yo.
 
 > **Trap — `ok (packets left the host)` is a default, not a measurement.**
-> `_lx_last_send_err` starts at 0 and is only ever assigned on a *failed* send
-> (`platform_linux.cyr:150`, `:300`). The dump prints the `ok` string whenever it
-> is 0 (`:517-519`), including when the socket never opened and `sendto` was never
-> called. If the line above says `never opened`, the `last sendto` and `last recv`
-> lines below it carry no information. Same for `last recv: no error recorded`.
+> `_lx_last_send_err` starts at 0 for each target and is only ever assigned on a
+> *failed* send. The dump prints the `ok` string whenever it is 0, including when
+> the socket never opened and `sendto` was never called. If the line above says
+> `never opened`, the `last sendto` and `last recv` lines below it carry no
+> information. Same for `last recv: no error recorded`.
 
 ---
 
@@ -249,8 +246,9 @@ The AGNOS backend (`src/platform_agnos.cyr`) shares no code with the Linux one �
 per-backend sovereignty. No POSIX, no sockets: sovereign ring-3 syscalls through
 the cyrius wrappers (`sys_icmp_echo_ex`#100, or `sys_icmp_echo`#55 on an agnos
 older than 1.56.48; `sys_udp_bind`/`send`/`recv`/`unbind` #51-54; `sys_net_*`
-#61; `sys_sigprocmask`/`sys_signalfd` #17/#18; `sys_uptime_ms`#40,
-`sys_sleep_ms`#41).
+#61; `sys_sigprocmask`/`sys_signalfd` #17/#18; `sys_epoll_*` #19-21;
+`sys_sleep_ms`#41; the clock is `uptime_us`#95, or `uptime_ms`#40 where that
+has no answer).
 
 `--diag` matters more here than on Linux, and that is why the flag exists at all.
 On agnos there is no `ip addr`, no `dmesg`, no second terminal. When a probe
@@ -360,8 +358,11 @@ apply:
 Two related consequences of the same contract, worth knowing before you read them
 as bugs:
 
-- **`rtt=0.00 ms` is normal.** The RTT yo prints is measured host-side with
-  `uptime_ms`#40 at 1 ms resolution, so any sub-millisecond reply prints 0.
+- **`rtt=0.00 ms` is an old reading.** The RTT yo prints is measured host-side.
+  Through 0.8.0 the clock was `uptime_ms`#40, so any sub-millisecond reply
+  printed 0. Since 0.9.0 it is `uptime_us`#95, and a LAN reply shows its real
+  fraction. Every RTT ending in `.00` now means yo fell back to #40: the
+  kernel has no #95, or it refused its timer calibration at boot.
 - **A successful probe is a synthesised reply.** `_ag_icmp_pong` is the model
   bridge: yo's surface is POSIX-shaped (`open` → `send_to` → `recv_ext`) but
   the echo is one-shot. `send_to` stores the request; `recv_ext` calls the echo,
@@ -378,13 +379,14 @@ long run from the keyboard, use a bounded `-c`.
 
 yo does handle **SIGINT** there. A parent or supervisor that sends one (`kill`#16:
 only yo's parent, yo itself or init may) ends the run with its summary, as
-Ctrl-C does on Linux. Two limits come from the kernel, where a signal is a
-pending bit that wakes no wait:
+Ctrl-C does on Linux. When it takes effect depends on where it lands:
 
-- **A reply wait runs to its end.** A SIGINT that lands while the echo is waiting
-  is seen when the echo returns: at the reply, or at `-W`.
-- **The interval sleep is sliced.** It runs in steps of at most 50 ms, checking
-  for the signal before each, so a SIGINT there ends the run within about 50 ms.
+- **In a reply wait, at the wait's end.** On agnos a signal is a pending bit, and
+  the echo's wait does not look at it. A SIGINT that lands while the echo is
+  waiting is seen when the echo returns: at the reply, or at `-W`.
+- **In the interval sleep, at once.** The sleep is an `epoll_wait`#21 on the
+  signal, which ends it. On an agnos older than 1.57.18 it runs in steps of at
+  most 50 ms instead, so there the signal is seen within about 50 ms.
 
 ### Two more AGNOS readings
 
@@ -411,7 +413,8 @@ and `/bin/yosmoke` (its helper), types the probes at the shell over QMP
   `2 sent · 2 received · 0% loss`;
 - `yo -c 2 -W 500 -i 0 -n --diag 192.0.2.1`, timed in the guest. It is the
   capture above, and the smoke asserts its counter lines and verdict;
-- two SIGINT runs, which `yosmoke` sends as yo's parent.
+- runs that a SIGINT ends, in the interval sleep and in a reply wait. `yosmoke`
+  sends it, as yo's parent.
 
 The empty-address failure case is printed on every run, so there is no need to
 point the default target at one. (The `ttl=` an AGNOS run prints is always

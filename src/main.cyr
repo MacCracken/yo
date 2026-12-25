@@ -27,19 +27,6 @@ fn _materialize_argv(ac): i64 {
 fn _puts(s): i64 { sys_write(1, s, strlen(s)); return 0; }
 fn _eputs(s): i64 { sys_write(2, s, strlen(s)); return 0; }
 
-# Emit a single LF byte to the given fd via a stack scratch buffer.
-# Workaround for a Cyrius compiler quirk where the 1-byte "\n" string
-# literal mis-binds when passed alone to `sys_write(fd, "\n", 1)`
-# or `_puts("\n")` — multi-char literals containing \n (e.g. " ms\n",
-# "\nA") render correctly. A 1-byte stack write sidesteps the literal
-# path entirely. See [[feedback_cyrius_single_byte_newline_literal]].
-fn _emit_lf(fd): i64 {
-    var b[1];
-    store8(&b, 10);
-    sys_write(fd, &b, 1);
-    return 0;
-}
-
 # Is `target` a literal of the family that `forced` (4 or 6) rules out? Prints
 # the error and returns 1 if so. v6buf / zone_buf are main's scratch.
 fn _main_af_mismatch(target, forced, v6buf, zone_buf): i64 {
@@ -47,13 +34,13 @@ fn _main_af_mismatch(target, forced, v6buf, zone_buf): i64 {
     if ((forced == 4) && (fam == 6)) {
         _eputs("yo: -4 given, but this is an IPv6 address: ");
         _eputs(target);
-        _emit_lf(2);
+        _eputs("\n");
         return 1;
     }
     if ((forced == 6) && (fam == 4)) {
         _eputs("yo: -6 given, but this is an IPv4 address: ");
         _eputs(target);
-        _emit_lf(2);
+        _eputs("\n");
         return 1;
     }
     return 0;
@@ -81,7 +68,7 @@ fn main() {
     if (rc == CLI_ERR_RANGE) {
         _eputs("yo: ");
         _eputs(cli_range_message());
-        _emit_lf(2);
+        _eputs("\n");
         cli_print_usage(2);
         return 2;
     }
@@ -93,8 +80,8 @@ fn main() {
     #   1 otherwise (every target was reachable but lost every packet)
     #
     # Address-family dispatch per target. Default resolution order:
-    #   ipv4_parse → ipv6_parse → dns_resolve (A) → dns_resolve_aaaa
-    # `-4` restricts to {ipv4_parse, dns_resolve (A)}. `-6` restricts
+    #   taar_ipv4_parse → ipv6_parse → dns_resolve (A) → dns_resolve_aaaa
+    # `-4` restricts to {taar_ipv4_parse, dns_resolve (A)}. `-6` restricts
     # to {ipv6_parse, dns_resolve_aaaa}. Reverse DNS path matches the
     # winning family (in-addr.arpa for v4, ip6.arpa for v6).
     #
@@ -118,7 +105,7 @@ fn main() {
     var i = 0;
     while (i < n_targets) {
         var target = cli_target_at(reg, i);
-        if ((i > 0) && (cli_quiet(reg) == 0)) { _emit_lf(1); }
+        if ((i > 0) && (cli_quiet(reg) == 0)) { _puts("\n"); }
 
         var af       = 0;
         var addr_arg = 0;
@@ -142,7 +129,7 @@ fn main() {
         }
 
         if (force_v6 == 0) {
-            var v4 = ipv4_parse(target);
+            var v4 = taar_ipv4_parse(target);
             if (v4 >= 0) {
                 af = 4;
                 addr_arg = v4;
@@ -182,7 +169,7 @@ fn main() {
                         if (scope_id <= 0) {
                             _eputs("yo: unknown interface: ");
                             _eputs(zone_buf);
-                            _emit_lf(2);
+                            _eputs("\n");
                             any_error = 1;
                             i = i + 1;
                             continue;
@@ -221,7 +208,7 @@ fn main() {
         if (af == 0) {
             _eputs("yo: cannot resolve host: ");
             _eputs(target);
-            _emit_lf(2);
+            _eputs("\n");
             any_error = 1;
             i = i + 1;
             continue;

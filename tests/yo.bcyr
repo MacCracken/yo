@@ -68,10 +68,10 @@ fn main(): i64 {
 
     # Address parsing — once per target, so not hot, but it is the surface that
     # takes untrusted input and the one most likely to regress on a refactor.
-    var b3 = bench_new("ipv4_parse dotted-quad");
+    var b3 = bench_new("taar_ipv4_parse dotted-quad");
     bench_batch_start(b3);
     i = 0;
-    while (i < 100000) { ipv4_parse("192.168.101.203"); i = i + 1; }
+    while (i < 100000) { taar_ipv4_parse("192.168.101.203"); i = i + 1; }
     bench_batch_stop(b3, 100000);
     bench_report(b3);
 

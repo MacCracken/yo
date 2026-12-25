@@ -22,7 +22,7 @@
 
 Own the **`ping` surface** in the AGNOS network-tools family: ICMP echo probes against IPv4 / IPv6 hosts, RTT measurement, packet-loss accounting. Cyrius-native, **per-backend sovereignty**:
 
-- **Linux backend** (`src/platform_linux.cyr`) — POSIX `socket()` pragmatic path, reached by raw syscall number (no libc).
+- **Linux backend** (`src/platform_linux.cyr`) — POSIX `socket()` pragmatic path, reached through the stdlib's `sys_*` wrappers (no libc, and no syscall numbers: a number means another call on another architecture).
 - **AGNOS backend** (`src/platform_agnos.cyr`) — sovereign ring-3 syscalls only; **no POSIX, no `socket()`**, ever, on this path. The rule is per-backend, not project-wide.
 - **Windows / Apple** — post-1.0. Host kernels, so they inherit the pragmatic treatment; the sovereignty rule only bites on AGNOS.
 
@@ -58,7 +58,7 @@ cyrius test                          # run [build].test + tests/*.tcyr
 - Test after every change, not after the feature is "done"
 - ONE change at a time — never bundle unrelated changes
 - Research before implementation — check vidya / existing patterns
-- Build with `cyrius build`, not raw `cat file | cc5` — the manifest auto-resolves deps and prepends includes
+- Build with `cyrius build`, not raw `cat file | cycc` — the manifest auto-resolves deps and prepends includes
 - Source files only need project includes — stdlib / external deps auto-resolve from `cyrius.cyml`
 - Every buffer declaration is a contract: a bare `var buf[N]` is N **bytes** inside a function but N **8-byte slots** (N × 8 bytes) at module scope — the cyrius guide's scope rule. Size each buffer against its largest write with that in mind
 - `&&` / `||` short-circuit; mixed expressions require explicit parens

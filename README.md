@@ -21,7 +21,7 @@ yo 8.8.8.8 (dns.google) — 56 bytes
 
 Same shape as `ping`, Cyrius-native end to end:
 
-- Per-backend sovereignty: the **Linux backend** uses POSIX `socket()` pragmatically (unprivileged SOCK_DGRAM ICMP with SOCK_RAW fallback), reached by raw syscall number — no libc. The **AGNOS backend** ships and uses sovereign ring-3 syscalls only, with no `socket()` anywhere on that path. See [ADR 0001](docs/adr/0001-per-backend-sovereignty.md).
+- Per-backend sovereignty: the **Linux backend** uses POSIX `socket()` pragmatically (unprivileged SOCK_DGRAM ICMP with SOCK_RAW fallback), reached through the Cyrius stdlib's syscall wrappers — no libc. The **AGNOS backend** ships and uses sovereign ring-3 syscalls only, with no `socket()` anywhere on that path. See [ADR 0001](docs/adr/0001-per-backend-sovereignty.md).
 - No `libc`, no `glibc`, no `musl`. Statically linked against the Cyrius stdlib only.
 - Reads naturally as a verb: `yo google.com`, `yo -c 4 192.168.1.1`, `yo -W 2000 router.local`.
 
@@ -29,8 +29,8 @@ Same shape as `ping`, Cyrius-native end to end:
 
 | Backend | Status | Notes |
 |---|---|---|
-| **Linux** | working (pre-1.0) | `src/platform_linux.cyr` — unprivileged SOCK_DGRAM ICMP, falls back to SOCK_RAW. Needs the caller's GID to fall inside `/proc/sys/net/ipv4/ping_group_range` for the unprivileged path. |
-| **AGNOS** | working (pre-1.0) | `src/platform_agnos.cyr` — sovereign `icmp_echo_ex`(#100, `icmp_echo`#55 on agnos < 1.56.48) + `udp_*`(#51-54) + `net_config`(#61, incl. the ICMP counters `--diag` prints) + `sigprocmask`/`signalfd`(#17/#18). Validated on iron (agnos 1.51.7 burn: `yo google.com` 4/4 at 0% loss) and in QEMU (`scripts/agnos-qemu-smoke.sh`). `-W` is the reply bound, capped at the kernel's 60 s (agnos ≥ 1.56.48; older kernels keep #55's fixed ~3 s). A SIGINT ends a run with its summary, but agnos raises none from the console, so Ctrl-C at the keyboard does nothing; the signal has to come from yo's parent or init, and it is seen between probes, not inside a reply wait. Not at feature parity: no ICMPv6, no `%zone` scope IDs, and the printed TTL is a nominal 64 — see [ADR 0002](docs/adr/0002-focused-kernel-icmp-syscall.md). |
+| **Linux** | working (pre-1.0) | `src/platform_linux.cyr` — unprivileged SOCK_DGRAM ICMP, falls back to SOCK_RAW. Releases are x86_64; `cyrius build --aarch64` works too, and CI runs that build under `qemu-aarch64`. Needs the caller's GID to fall inside `/proc/sys/net/ipv4/ping_group_range` for the unprivileged path. |
+| **AGNOS** | working (pre-1.0) | `src/platform_agnos.cyr` — sovereign `icmp_echo_ex`(#100, `icmp_echo`#55 on agnos < 1.56.48) + `udp_*`(#51-54) + `net_config`(#61, incl. the ICMP counters `--diag` prints) + `sigprocmask`/`signalfd`(#17/#18) + `epoll`(#19-21). Validated on iron (agnos 1.51.7 burn: `yo google.com` 4/4 at 0% loss) and in QEMU (`scripts/agnos-qemu-smoke.sh`). `-W` is the reply bound, capped at the kernel's 60 s (agnos ≥ 1.56.48; older kernels keep #55's fixed ~3 s). A SIGINT ends a run with its summary, but agnos raises none from the console, so Ctrl-C at the keyboard does nothing; the signal has to come from yo's parent or init, and it is seen between probes and in the interval sleep, not inside a reply wait. Not at feature parity: no ICMPv6, no `%zone` scope IDs, and the printed TTL is a nominal 64 — see [ADR 0002](docs/adr/0002-focused-kernel-icmp-syscall.md). |
 | **Windows** | post-1.0 | |
 | **Apple** | post-1.0 | |
 
@@ -74,7 +74,7 @@ of those you hit — see [the diagnostic guide](docs/guides/diagnosing-no-reply.
 | **whirl** | `curl` + `wget` | HTTP / HTTPS transfer — *"the packet whirls out, the response whirls back"* |
 | **dig** | `dig` | DNS resolver — *"dig out the address record"* |
 
-All three consume **taar** (Hindi तार, *wire/string/connection*) — the network-probe substrate library. The extraction happened at yo 0.5.5, on the second-consumer trigger: `dig` grew a real resolver and the two shipped a byte-identical IPv4 parser, so the codec moved out. yo consumes exactly one taar symbol, `ipv4_parse`; taar's `socket`/`dns` modules ride along in the bundle and are eliminated from yo's binary.
+All three consume **taar** (Hindi तार, *wire/string/connection*) — the network-probe substrate library. The extraction happened at yo 0.5.5, on the second-consumer trigger: `dig` grew a real resolver and the two shipped a byte-identical IPv4 parser, so the codec moved out. yo consumes one taar function, `taar_ipv4_parse`; taar's `socket`/`dns` modules ride along in the bundle and are never called; a `CYRIUS_DCE=1` build removes them.
 
 ## Status
 

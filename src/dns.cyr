@@ -383,7 +383,7 @@ fn _dns_resolv_conf_nameserver(buf, len): i64 {
                         var ipbuf = alloc(n + 1);
                         memcpy(ipbuf, buf + ip_start, n);
                         store8(ipbuf + n, 0);
-                        var addr = ipv4_parse(ipbuf);
+                        var addr = taar_ipv4_parse(ipbuf);
                         if (addr >= 0) { return addr; }
                     }
                 }

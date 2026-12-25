@@ -61,9 +61,7 @@ fn fz_check(ok, round, id): i64 {
             fmt_int(id);
             sys_write(2, " failed at round ", 17);
             fmt_int(round);
-            var lf[8];
-            store8(&lf, 10);
-            sys_write(2, &lf, 1);
+            sys_write(2, "\n", 1);
         }
         _fz_fail = _fz_fail + 1;
     }

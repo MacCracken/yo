@@ -252,3 +252,20 @@ added, without a POSIX call on the AGNOS path:
   bullet calling them a kernel ask is history.
 
 ICMPv6, scope IDs and a real TTL remain absent, for the reasons given above.
+
+## Update — 2026-12-24, yo 0.9.0
+
+The decision stands. The Linux half of it no longer needs numbers:
+
+- **`src/platform_linux.cyr` holds no syscall number.** The `_LX_SYS_*` constants
+  quoted above were x86_64's, and on another architecture they are other calls. In
+  an `--aarch64` build 14 ran `removexattr` instead of `rt_sigprocmask`, and 289 ran
+  `pkey_alloc` instead of `signalfd4`. Every call now goes through the stdlib's
+  `sys_*` wrappers. They are still raw syscalls with no libc under them, so
+  "pragmatic" means what it meant: POSIX semantics, not a borrowed runtime.
+- **AGNOS gained the epoll calls (#19-21)** for the interval sleep, and its clock is
+  `uptime_us`#95. The sleep is no longer sliced where the kernel has a timed
+  `epoll_wait` (agnos 1.57.18 on).
+
+Both backends define 27 `platform_*` functions today, not the 21 of the first
+version.

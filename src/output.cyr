@@ -38,7 +38,7 @@ fn _output_print_us_as_ms(us): i64 {
 
 fn _output_puts(s): i64 { sys_write(1, s, strlen(s)); return 0; }
 
-# Write a packed IPv4 (high byte = first octet, matches ipv4_parse)
+# Write a packed IPv4 (high byte = first octet, matches taar_ipv4_parse)
 # into buf as a NUL-terminated cstr like "255.255.255.255". Returns
 # bytes written, not counting NUL. Buf must hold at least 16 bytes.
 fn output_ipv4_to_buf(packed, buf): i64 {
@@ -239,9 +239,7 @@ fn output_send_error(seq, err): i64 {
         _output_puts(" ");
         _output_puts(nm);
     }
-    var lf[8];
-    store8(&lf, 10);                    # LF via a stack byte: a 1-byte "\n" literal mis-binds
-    sys_write(1, &lf, 1);
+    _output_puts("\n");
     return 0;
 }
 
@@ -264,12 +262,7 @@ fn output_summary(s): i64 {
         _output_print_us_as_ms(stats_max_us(s));
         _output_puts(" ms\n");
     } else {
-        # Single-byte "\n" literal mis-binds under the current Cyrius
-        # toolchain; emit LF via a stack scratch buffer. Same workaround
-        # as main.cyr:_emit_lf.
-        var lf[1];
-        store8(&lf, 10);
-        sys_write(1, &lf, 1);
+        _output_puts("\n");
     }
     return 0;
 }

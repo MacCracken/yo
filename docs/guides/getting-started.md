@@ -27,6 +27,17 @@ Test entry points must clamp their exit code (`if (r > 0) { r = 1; }`) before
 exiting — `assert_summary()` returns the raw failure *count*, and a wait status is
 only 8 bits, so exactly 256 / 512 / 768 failures would exit 0 and score PASS.
 
+## Verifying the aarch64 build
+
+yo reaches the kernel only through the stdlib's `sys_*` wrappers, never by number;
+CI refuses a bare `syscall(` in `src/`. With `qemu-user` installed, the unit suite
+and the end-to-end checks run on the aarch64 build too, as CI runs them:
+
+```sh
+cyrius test --aarch64
+YO_ARCH=aarch64 bash tests/integration/run.sh
+```
+
 ## Verifying the AGNOS backend
 
 The host build never compiles `src/platform_agnos.cyr`, and `cyrius test` cannot
@@ -34,7 +45,7 @@ reach it. Two commands do:
 
 ```sh
 cyrius build --agnos src/main.cyr build/yo-agnos   # compiles the agnos arm
-sh scripts/agnos-qemu-smoke.sh                     # boots agnos in QEMU and probes
+bash scripts/agnos-qemu-smoke.sh                   # boots agnos in QEMU and probes
 ```
 
 The smoke needs sibling checkouts (`../agnos`, `../gnoboot`, `../agnoshi`) built, plus

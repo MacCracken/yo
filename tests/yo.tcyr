@@ -227,32 +227,39 @@ fn main() {
     var av_u = _mk_argv("yo", "--nope", "host", 0, 0, 0, 0, 0);
     assert_eq(cli_parse_argv(reg_u, 3, av_u), CLI_ERR_PARSE, "unknown long flag → CLI_ERR_PARSE");
 
-    # ----- ipv4_parse: happy paths -----
-    test_group("ipv4_parse valid");
+    # ----- taar_ipv4_parse: happy paths -----
+    test_group("taar_ipv4_parse valid");
 
-    assert_eq(ipv4_parse("0.0.0.0"),         0x00000000, "all zeros");
-    assert_eq(ipv4_parse("127.0.0.1"),       0x7F000001, "loopback");
-    assert_eq(ipv4_parse("192.168.1.1"),     0xC0A80101, "rfc1918 /16");
-    assert_eq(ipv4_parse("255.255.255.255"), 0xFFFFFFFF, "broadcast / max");
-    assert_eq(ipv4_parse("8.8.8.8"),         0x08080808, "single-digit segs");
-    assert_eq(ipv4_parse("10.20.30.40"),     0x0A141E28, "two-digit segs");
+    assert_eq(taar_ipv4_parse("0.0.0.0"),         0x00000000, "all zeros");
+    assert_eq(taar_ipv4_parse("127.0.0.1"),       0x7F000001, "loopback");
+    assert_eq(taar_ipv4_parse("192.168.1.1"),     0xC0A80101, "rfc1918 /16");
+    assert_eq(taar_ipv4_parse("255.255.255.255"), 0xFFFFFFFF, "broadcast / max");
+    assert_eq(taar_ipv4_parse("8.8.8.8"),         0x08080808, "single-digit segs");
+    assert_eq(taar_ipv4_parse("10.20.30.40"),     0x0A141E28, "two-digit segs");
 
-    # ----- ipv4_parse: rejects -----
-    test_group("ipv4_parse invalid");
+    # ----- taar_ipv4_parse: rejects -----
+    test_group("taar_ipv4_parse invalid");
 
-    assert(ipv4_parse("")          < 0, "empty string rejected");
-    assert(ipv4_parse("1.2.3")     < 0, "too few segments");
-    assert(ipv4_parse("1.2.3.4.5") < 0, "too many segments");
-    assert(ipv4_parse("256.0.0.0") < 0, "segment > 255");
-    assert(ipv4_parse("999.0.0.0") < 0, "3-digit overflow caught mid-parse");
-    assert(ipv4_parse("1.2.3.4 ")  < 0, "trailing space rejected");
-    assert(ipv4_parse("1.2.3.")    < 0, "trailing dot rejected");
-    assert(ipv4_parse(".1.2.3.4")  < 0, "leading dot rejected");
-    assert(ipv4_parse("1..2.3")    < 0, "empty segment rejected");
-    assert(ipv4_parse("abc")       < 0, "alpha-only rejected");
-    assert(ipv4_parse("1.2.3.4a")  < 0, "trailing garbage rejected");
-    assert(ipv4_parse("1234.5.6.7") < 0, "4-digit segment rejected");
-    assert_eq(ipv4_parse(0), IPV4_PARSE_FAIL, "null ptr → FAIL sentinel");
+    assert(taar_ipv4_parse("")          < 0, "empty string rejected");
+    assert(taar_ipv4_parse("1.2.3")     < 0, "too few segments");
+    assert(taar_ipv4_parse("1.2.3.4.5") < 0, "too many segments");
+    assert(taar_ipv4_parse("256.0.0.0") < 0, "segment > 255");
+    assert(taar_ipv4_parse("999.0.0.0") < 0, "3-digit overflow caught mid-parse");
+    assert(taar_ipv4_parse("1.2.3.4 ")  < 0, "trailing space rejected");
+    assert(taar_ipv4_parse("1.2.3.")    < 0, "trailing dot rejected");
+    assert(taar_ipv4_parse(".1.2.3.4")  < 0, "leading dot rejected");
+    assert(taar_ipv4_parse("1..2.3")    < 0, "empty segment rejected");
+    assert(taar_ipv4_parse("abc")       < 0, "alpha-only rejected");
+    assert(taar_ipv4_parse("1.2.3.4a")  < 0, "trailing garbage rejected");
+    assert(taar_ipv4_parse("1234.5.6.7") < 0, "4-digit segment rejected");
+    assert_eq(taar_ipv4_parse(0), TAAR_IPV4_PARSE_FAIL, "null ptr → FAIL sentinel");
+
+    # An octet with a leading zero is refused, not read as decimal: inet_aton(3)
+    # reads "010" as octal 8, so the same string named two hosts.
+    assert_eq(taar_ipv4_parse("010.1.1.1"), TAAR_IPV4_PARSE_FAIL, "leading zero, first octet");
+    assert_eq(taar_ipv4_parse("10.1.1.01"), TAAR_IPV4_PARSE_FAIL, "leading zero, last octet");
+    assert_eq(taar_ipv4_parse("1.00.0.1"),  TAAR_IPV4_PARSE_FAIL, "00 is not an octet");
+    assert_eq(taar_ipv4_parse("10.0.0.1"),  0x0A000001, "a bare 0 octet is");
 
     # ----- stats: empty + single sample -----
     test_group("stats basics");
@@ -1068,6 +1075,9 @@ fn main() {
     assert_eq(load8(&v6 + 12), 1,    "byte 12 = 1");
     assert_eq(load8(&v6 + 15), 4,    "byte 15 = 4");
 
+    # The embedded quad follows the IPv4 rules, leading zeros included.
+    assert(ipv6_parse("::ffff:010.2.3.4", &v6) != 0, "leading-zero octet in the quad rejected");
+
     # Full eight-group no-`::` form: 0:0:0:0:0:ffff:1.2.3.4
     assert_eq(ipv6_parse("0:0:0:0:0:ffff:1.2.3.4", &v6), 0, "full-form mapped parses");
     assert_eq(load8(&v6 + 10), 0xFF, "full byte 10 = ff");
@@ -1244,6 +1254,8 @@ fn main() {
     assert_eq(_dns_resolv_conf_nameserver(rf4, strlen(rf4)), 0x01020304, "CRLF line parses");
     var rf5 = "nameserver fe80::1\r\nnameserver 9.9.9.9\r\n";
     assert_eq(_dns_resolv_conf_nameserver(rf5, strlen(rf5)), 0x09090909, "usable server after an unusable one");
+    var rf6 = "nameserver 010.0.0.1\n";
+    assert_eq(_dns_resolv_conf_nameserver(rf6, strlen(rf6)), DNS_RESOLV_UNUSABLE, "leading-zero octet → unusable");
 
     # ----- K: the DNS socket hears only the server it asked -----
     test_group("audit K: DNS replies only from the server");
@@ -1327,8 +1339,8 @@ fn main() {
     var qidv = _dns_new_qid();
     assert((qidv >= 0) && (qidv <= 0xFFFF), "query ID is 16 bits");
 
-    # ----- 0.8.0: the AGNOS decisions (pure, shared) -----
-    test_group("0.8.0: AGNOS -W, #100 probe, counters, sleep slices");
+    # ----- the AGNOS decisions (pure, shared) -----
+    test_group("AGNOS decisions: -W, #100 probe, counters, interval sleep");
 
     # -W through icmp_echo_ex#100: <= 0 would pick the kernel's ~3 s default.
     assert_eq(platform_echo_timeout_ms(500), 500, "-W 500 passes through");
@@ -1357,10 +1369,25 @@ fn main() {
     assert_eq(platform_icmp_verdict(9, 11, 3, 4), PLATFORM_ICMP_OTHER_REPLY,
         "a reply matched that was not yo's");
 
-    # The interval sleep is cut into slices so a SIGINT is seen between them.
+    # Without a timed epoll_wait#21 the interval sleep is cut into slices, so a
+    # SIGINT is seen between them.
     assert_eq(platform_sleep_slice_ms(1000), PLATFORM_SLEEP_SLICE_MS, "a long sleep is sliced");
     assert_eq(platform_sleep_slice_ms(PLATFORM_SLEEP_SLICE_MS), PLATFORM_SLEEP_SLICE_MS, "one whole slice");
     assert_eq(platform_sleep_slice_ms(7), 7, "the tail sleeps what is left");
+
+    # The timed wait is probed through power_source#114, which arrived in 1.57.18.
+    assert_eq(platform_timed_wait_available(0 - 1), 0, "#114 unknown → older kernel, no epoll_wait");
+    assert_eq(platform_timed_wait_available(0), 1, "0 (it cannot say) is still a 1.57.18+ kernel");
+    assert_eq(platform_timed_wait_available(0x1101), 1, "a power word means a 1.57.18+ kernel");
+
+    # After an epoll_wait#21: sleep by hand only when it did not wait.
+    assert_eq(platform_sleep_rest_ms(1, 500), 0, "SIGINT pending → look at once");
+    assert_eq(platform_sleep_rest_ms(PLATFORM_WAIT_EINTR, 500), 0, "another signal → back to the wait");
+    assert_eq(platform_sleep_rest_ms(0, 0), 0, "timed out → the interval is over");
+    assert_eq(platform_sleep_rest_ms(0 - 1, 0 - 3), 0, "past the deadline → never a negative sleep");
+    assert_eq(platform_sleep_rest_ms(0 - 1, 500), PLATFORM_SLEEP_SLICE_MS, "no wait to be had → one slice");
+    assert_eq(platform_sleep_rest_ms(0 - 1, 7), 7, "no wait, short tail → what is left");
+    assert_eq(platform_sleep_rest_ms(0, 500), PLATFORM_SLEEP_SLICE_MS, "returned early → a slice, no spin");
 
     # ----- A, G, S: which frames count as the reply -----
     test_group("audit A+G+S: reply acceptance");
@@ -1428,7 +1455,9 @@ fn main() {
     platform_diag_reset();
     assert_eq(platform_wait_readable(ew, esig, 60), 0, "a quiet wait times out (0)");
     assert_eq(_lx_last_recv_err, 0 - 11, "...and records -11 for --diag's timeout line");
-    assert((platform_now_us() - et0) >= 50000, "...after roughly its timeout");
+    var equiet = platform_now_us() - et0;
+    assert(equiet >= 50000, "...after roughly its timeout");
+    assert(equiet < 10000000, "...which the clock counts in microseconds, not nanoseconds");
     sys_kill(sys_getpid(), 2);                                     # SIGINT to ourselves (blocked → queued)
     et0 = platform_now_us();
     assert_eq(platform_wait_readable(ew, esig, 5000), 2, "SIGINT ends a 5 s reply wait (2)");
@@ -1503,6 +1532,7 @@ fn main() {
     assert_eq(ipv6_literal_family("fe80::1%lo", pv6, pzb), 6, "IPv6 with zone → 6");
     assert_eq(ipv6_literal_family("::ffff:192.0.2.1", pv6, pzb), 4, "IPv4-mapped → 4");
     assert_eq(ipv6_literal_family("example.com", pv6, pzb), 0, "hostname → 0");
+    assert_eq(ipv6_literal_family("010.1.1.1", pv6, pzb), 0, "leading-zero octet → no literal");
 
     # ----- E, M: the watch is undone, and diag state starts clean -----
     test_group("audit E+M: watch removal + diag reset");
@@ -1511,7 +1541,7 @@ fn main() {
     platform_remove_interrupt_watch(mw);
     var mold = alloc(8);
     store64(mold, 0);
-    syscall(_LX_SYS_RT_SIGPROCMASK, _LX_SIG_BLOCK, 0, mold, 8);  # read the mask, change nothing
+    sys_sigprocmask(SIG_BLOCK, 0, mold);  # read the mask, change nothing
     assert_eq(load64(mold) & 2, 0, "SIGINT unblocked after the watch is removed");
     _lx_last_send_err = 0 - 101;
     _lx_last_recv_err = 0 - 11;

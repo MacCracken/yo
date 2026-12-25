@@ -8,8 +8,8 @@
 # evidence it ever worked is two manual iron burns in agnos's CHANGELOG (1.45.16:
 # `yo google.com` 2/4 = 50% loss, RX-ring overflow; 1.51.7 on 2026-07-02: 4/4 at
 # 0% loss). Manual burns are not a regression gate — nothing catches a break
-# between them. This is that gate. It is manual (roadmap.md § 0.8.x weighs running
-# it in CI).
+# between them. This is that gate. It is manual (roadmap.md § AGNOS evidence weighs
+# running it in CI).
 #
 # HOW IT DRIVES THE SHELL. agnos has NO serial RX path — console input comes from
 # `kbd_read_blocking` (kernel/core/syscall.cyr), a USB-keyboard read. So
@@ -23,20 +23,24 @@
 #   load-bearing : /bin/yo loads and runs in ring 3 (its banner reaches serial)
 #   load-bearing : it prints a summary line, no #PF / PANIC
 #   load-bearing : replies received, 0% loss   [see SLIRP note]
+#   load-bearing : RTTs carry a fraction, not whole milliseconds
 #   load-bearing : -s 3000 is refused with EMSGSIZE (audit D)
 #   load-bearing : -W is the reply bound (icmp_echo_ex#100): two probes at -W 500
 #                  against an unreachable address take ~1 s, not #55's ~6 s
 #   load-bearing : --diag prints the ICMP counters for this run (tx moved by 2,
 #                  rx did not) and says the requests left the host
-#   load-bearing : SIGINT ends a run: in the interval sleep within ~one slice,
-#                  with a summary; during the last probe's reply wait, without
-#                  starting the next target
+#   load-bearing : SIGINT ends a run: in the interval sleep, with a summary;
+#                  during the last probe's reply wait, without starting the next
+#                  target
+#   load-bearing : SIGINT ends the interval sleep at once: the sleep is one wait on
+#                  the signal, not 50 ms slices (on agnos 1.57.18 or later)
 #
 # THE SIGINT HELPER. agnos lets only a process's parent, the process itself or
 # init signal it, no console key raises SIGINT, and agnsh has no kill builtin.
 # tests/agnos/yosmoke.cyr is a small parent that spawns yo, signals it and
 # times it; it goes on the image as /bin/yosmoke. It times the -W run too, so
 # the measurement stays inside the guest, away from QMP typing and serial polling.
+# Its header says how its `wake` mode tells one wait from 50 ms slices.
 #
 # SLIRP NOTE. QEMU user-mode networking forwards guest ICMP through a host ping
 # socket, which needs the host's net.ipv4.ping_group_range to include the calling
@@ -359,13 +363,17 @@ run_cmd() {
 }
 
 # -W through icmp_echo_ex#100, timed in the guest, with the --diag counters. Two
-# probes, -W 500, no interval: ~1 s. On #55 each would wait its fixed ~3 s.
+# probes, -W 500, no interval: ~1 s. On #55 each would wait its fixed ~3 s. The
+# time is yo's own: yosmoke prints yo's output after the clock has stopped, here and
+# in the SIGINT runs below.
 CMD3="yosmoke time /bin/yo -c 2 -W 500 -i 0 -n -s 24 --diag $UNREACH"
 run_cmd "$CMD3" 30
 
 # SIGINT in the interval sleep. -i 2000 puts 3200 ms mid-sleep whether or not
-# replies come back (probes at 0/2000 with replies, 0/2500 without), so a
-# sliced sleep sees it within ~one 50 ms slice and a whole 2 s sleep would not.
+# replies come back (probes at 0/2000 with replies, 0/2500 without). A sleep that
+# does not see the signal would run on for another ~800 ms. ⚠ This run does not
+# tell the epoll_wait from 50 ms slices, which end inside its limit too; the
+# `wake` run below does.
 CMD4="yosmoke sigint 3200 /bin/yo -c 30 -W 500 -i 2000 -n -s 40 $TARGET"
 run_cmd "$CMD4" 30
 
@@ -374,6 +382,13 @@ run_cmd "$CMD4" 30
 # second target must not start (probe_run's post-loop check).
 CMD5="yosmoke sigint 700 /bin/yo -c 1 -W 2000 -n -s 41 $UNREACH $TARGET"
 run_cmd "$CMD5" 30
+
+# How soon the interval sleep ends at a SIGINT: the median of nine runs, each
+# signalled near the start of a sleep. One wait answers at once; a sleep in 50 ms
+# slices has most of a slice left. On agnos before 1.57.18 yo does sleep in slices,
+# and yosmoke says so instead of measuring.
+CMD6="yosmoke wake 9 /bin/yo -c 2 -W 500 -i 2000 -n -s 42 $TARGET"
+run_cmd "$CMD6" 45
 
 cleanup; trap - EXIT
 
@@ -387,7 +402,7 @@ ys_field() { segment "$1" | sed -n "s/.*yosmoke: [a-z]* .*$2=\(-\{0,1\}[0-9]*\).
 
 echo ""
 echo "  --- yo output ---"
-for _c in "$CMD" "$CMD2" "$CMD3" "$CMD4" "$CMD5"; do
+for _c in "$CMD" "$CMD2" "$CMD3" "$CMD4" "$CMD5" "$CMD6"; do
     echo "  > $_c"
     segment "$_c" | sed 's/^/    /'
 done
@@ -436,6 +451,17 @@ else
     fi
 fi
 
+# The clock is uptime_us#95, so an RTT has a fraction. On the millisecond clock
+# (uptime_ms#40) every one of them ends in .00.
+if [ "$SLIRP_ICMP" -eq 1 ]; then
+    RTTS="$(logtext | sed -n 's/^ *seq=[0-9]* .*rtt=\([0-9]*\.[0-9]*\) ms.*/\1/p' | tr '\n' ' ')"
+    if echo "$RTTS" | grep -qE '\.(0[1-9]|[1-9][0-9])( |$)'; then
+        pass "RTTs carry a fraction of a millisecond: $RTTS"
+    else
+        fail "every RTT is a whole millisecond (${RTTS:-none}): the clock is not uptime_us#95, or this boot refused its timer calibration"
+    fi
+fi
+
 # --- 0.8.0: -W, the --diag counters, SIGINT --------------------------------
 
 # -W: two 500 ms waits, so >= 1000 ms (the kernel bound is never early) and well
@@ -469,7 +495,7 @@ else
     fail "--diag gave no 'requests left this host' verdict"
 fi
 
-# SIGINT in the interval sleep: seen within a slice, and yo still summarises.
+# SIGINT in the interval sleep: it ends the sleep, and yo still summarises.
 S_MS="$(ys_field "$CMD4" ms)"
 S_KILL="$(ys_field "$CMD4" kill)"
 S_EXIT="$(ys_field "$CMD4" exit)"
@@ -479,9 +505,9 @@ if [ -z "$S_MS" ]; then
 elif [ "$S_KILL" != "0" ]; then
     fail "SIGINT run (sleep): kill#16 answered $S_KILL"
 elif [ "$S_MS" -lt 400 ]; then
-    pass "SIGINT in the interval sleep ended yo in $S_MS ms (sliced sleep)"
+    pass "SIGINT in the interval sleep ended yo in $S_MS ms, not at the end of the 2 s interval"
 else
-    fail "SIGINT in the interval sleep took $S_MS ms to end yo; expected < 400 (one 50 ms slice)"
+    fail "SIGINT in the interval sleep took $S_MS ms to end yo; expected < 400"
 fi
 if [ -n "$S_SENT" ] && [ "$S_SENT" -ge 1 ] && [ "$S_SENT" -lt 30 ]; then
     pass "the interrupted run printed its summary: $S_SENT of 30 sent"
@@ -492,6 +518,19 @@ if [ -n "$S_EXIT" ] && [ "$S_EXIT" -lt 256 ]; then
     pass "yo exited normally after SIGINT (status $S_EXIT), not by the signal"
 else
     fail "yo's wait status after SIGINT was '${S_EXIT}'"
+fi
+
+# SIGINT near the start of the interval sleep: one wait, not slices.
+K_MS="$(ys_field "$CMD6" ms)"
+K_US="$(segment "$CMD6" | sed -n 's/.*yosmoke: woke after (us) //p' | head -1)"
+if segment "$CMD6" | grep -qa "yosmoke: wake unavailable done"; then
+    echo "  INFO: this kernel is older than agnos 1.57.18, so the interval sleep runs in 50 ms slices"
+elif [ -z "$K_MS" ]; then
+    fail "wake run: no result ($(segment "$CMD6" | grep -a 'yosmoke:' | head -1))"
+elif [ "$K_MS" -le 20 ]; then
+    pass "SIGINT ends the interval sleep at once: median of 9 at most $K_MS ms (us: $K_US)"
+else
+    fail "SIGINT took a median of $K_MS ms to end the interval sleep (us: $K_US); one wait takes under 1, 50 ms slices 30 or more"
 fi
 
 # SIGINT during the last probe's reply wait, with a second target queued.

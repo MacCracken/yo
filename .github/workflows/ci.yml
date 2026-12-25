@@ -41,8 +41,11 @@ jobs:
           # The installer is taken at the pinned tag, not cyrius `main`: it is the
           # code that verifies the release tarball's checksum and Ed25519
           # signature, so an unpinned copy could skip all of it.
-          curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh" | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run: in `curl … | sh` a failed download is an empty
+          # script, which succeeds, and the next step finds no `cyrius`.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
@@ -67,6 +70,19 @@ jobs:
         # and a headline feature. `cyrius test` cannot cover it either: the test
         # binary is a host build, so every assertion runs against the Linux arm.
         run: cyrius build --agnos src/main.cyr build/${{ github.event.repository.name }}-agnos
+
+      - name: No syscall numbers in src/
+        # A number means a different call on another architecture: 44 is sendto on
+        # x86_64 and fstatfs on aarch64, and 61 is wait4 on x86_64 Linux and
+        # net_config on AGNOS. It compiles cleanly either way. src/ reaches the
+        # kernel through the stdlib's sys_* wrappers, so it has no bare syscall()
+        # at all; a number behind a constant would get past a check for digits.
+        # `^[^#]*` skips comments.
+        run: |
+          if grep -nE '^[^#]*\bsyscall[[:space:]]*\(' src/*.cyr; then
+            echo "error: bare syscall() above; use the stdlib's sys_* wrapper"
+            exit 1
+          fi
 
       - name: Cleanliness (cyrius audit)
         # fmt, lint and doc-coverage gates over src/ and tests/ (plus a test and
@@ -103,6 +119,17 @@ jobs:
         # YO_REQUIRE_NETNS=1 makes "could not enter a namespace" a failure, not
         # a silent skip.
         run: YO_REQUIRE_NETNS=1 bash tests/integration/run.sh
+
+      - name: aarch64 (built, and run under qemu-user)
+        # The binaries must run here, not only build. Through 0.8.0 the Linux
+        # backend held x86_64 syscall numbers, and its --aarch64 build was clean
+        # and wrong: the signal mask call ran removexattr(2) and the signalfd call
+        # ran pkey_alloc(2), so the Ctrl-C watch never worked. The unit suite and
+        # the integration script both run again on the aarch64 build.
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          cyrius test --aarch64
+          YO_ARCH=aarch64 YO_REQUIRE_NETNS=1 bash tests/integration/run.sh
 
       # NOTE: scripts/agnos-qemu-smoke.sh is deliberately NOT run here. It needs
       # sibling checkouts (agnos, gnoboot, agnoshi) plus QEMU + OVMF, which a

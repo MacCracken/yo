@@ -4,15 +4,16 @@
 # the same 27-function platform_* surface; probe.cyr and dns.cyr call that surface
 # and never learn which one they got.
 #
-#   src/platform_linux.cyr   POSIX sockets, reached by raw syscall number (no
-#                            libc). Unprivileged AF_INET SOCK_DGRAM ICMP with a
-#                            SOCK_RAW fallback.
+#   src/platform_linux.cyr   POSIX sockets, reached through the stdlib's sys_*
+#                            wrappers (no libc, no syscall numbers). Unprivileged
+#                            AF_INET SOCK_DGRAM ICMP with a SOCK_RAW fallback.
 #   src/platform_agnos.cyr   No POSIX. Sovereign ring-3 agnos syscalls —
 #                            icmp_echo_ex(#100, or icmp_echo #55 before agnos
 #                            1.56.48), udp_bind/send/recv/unbind (#51-54),
 #                            net_config(#61, address fields and ICMP counters),
-#                            sigprocmask/signalfd (#17/#18), getrandom(#45),
-#                            uptime/sleep (#40/#41). Landed 0.5.3; iron-validated
+#                            sigprocmask/signalfd (#17/#18), epoll (#19-21),
+#                            getrandom(#45), sleep (#41), the monotonic clock
+#                            (#95, or #40). Landed 0.5.3; iron-validated
 #                            on the agnos 1.51.7 burn; gated in CI by `cyrius
 #                            build --agnos` and locally by scripts/agnos-qemu-smoke.sh.
 #
@@ -31,8 +32,8 @@
 
 # Did a datagram come from the peer we sent to? `from` is the 16-byte record the
 # AGNOS udp_recv#53 kernel fills: source ip at +0 (packed, first octet high, as
-# ipv4_parse packs it) and source port at +8 — the layout taar 0.6.2 confirmed
-# in the agnos kernel source (net_ingress.cyr, net.cyr). The kernel delivers a
+# taar_ipv4_parse packs it) and source port at +8 (the agnos kernel's
+# net_ingress.cyr and net.cyr fill it so). The kernel delivers a
 # datagram by destination port alone, so without this check anyone who guesses
 # the port can answer a DNS query (audit finding K). A zero `peer_port` means
 # nothing has been sent yet and accepts any sender. 1 = accept, 0 = drop.
@@ -95,16 +96,47 @@ fn platform_icmp_verdict(tx0, tx1, rx0, rx1): i64 {
     return PLATFORM_ICMP_OTHER_REPLY;
 }
 
-# The longest single sleep_ms#41 the AGNOS interval sleep takes before it
-# looks at the signalfd again, so the most a SIGINT waits to be seen there.
+# Does this agnos kernel have a timed epoll_wait#21, the wait a SIGINT ends?
+# `power` is power_source#114's answer, which is never negative on a kernel that
+# has the call. #114 came in 1.57.18 and the timed wait in 1.57.17, so an answer
+# means both; only a 1.57.17 kernel is taken for an older one, and it sleeps in
+# slices. The question matters because epoll_wait must not be called at all on an
+# old kernel: before 1.56.40 it halted the CPU with interrupts off when nothing
+# was ready, which can hang the machine. 1 = the wait is there, 0 = use slices.
+fn platform_timed_wait_available(power): i64 {
+    if (power < 0) { return 0; }
+    return 1;
+}
+
+# The longest single sleep_ms#41 the AGNOS interval sleep takes before it looks
+# at the signalfd again, so the most a SIGINT waits to be seen there when the
+# sleep runs in slices.
 var PLATFORM_SLEEP_SLICE_MS = 50;
 
-# How long the next slice of an interruptible AGNOS sleep is, with `left_ms`
-# of the interval to go. An agnos signal wakes no sleep_ms#41 (a signal is a
-# pending bit with no default action), so the sleep is cut into slices.
+# How long the next slice of a sliced AGNOS sleep is, with `left_ms` of the
+# interval to go. An agnos signal wakes no sleep_ms#41 (a signal is a pending
+# bit with no default action), so without a timed epoll_wait#21 the sleep is cut
+# into slices.
 fn platform_sleep_slice_ms(left_ms): i64 {
     if (left_ms > PLATFORM_SLEEP_SLICE_MS) { return PLATFORM_SLEEP_SLICE_MS; }
     return left_ms;
+}
+
+# epoll_wait#21's answer when a signal nobody blocked was posted during the wait.
+var PLATFORM_WAIT_EINTR = 0 - 4;
+
+# After an epoll_wait#21 that returned `rc`, how long the AGNOS interval sleep
+# must sleep by hand before it looks again, with `left_ms` of the interval to go:
+#   nothing left          0, the interval is over
+#   rc > 0                0, a SIGINT is pending: look at once
+#   PLATFORM_WAIT_EINTR   0, some other signal came: go back to the wait
+#   anything else         one slice: the call did not wait (it failed, or there
+#                         is none to call), so without a sleep the loop would spin
+fn platform_sleep_rest_ms(rc, left_ms): i64 {
+    if (left_ms <= 0) { return 0; }
+    if (rc > 0) { return 0; }
+    if (rc == PLATFORM_WAIT_EINTR) { return 0; }
+    return platform_sleep_slice_ms(left_ms);
 }
 
 #ifdef CYRIUS_TARGET_AGNOS

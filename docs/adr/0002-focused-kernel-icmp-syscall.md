@@ -119,3 +119,19 @@ and yo has adopted it. This decision stands; three of its consequences moved.
 Costs 2 to 4 stand: the RTT floor, the synthesised reply and the nominal TTL.
 The floor is lower than it was. Since agnos 1.57.7 `uptime_ms`#40 is the
 calibrated TSC, so yo's host-side RTT has 1 ms resolution, not 10 ms.
+
+## Update — 2026-12-24, yo 0.9.0
+
+- **Cost 2, the RTT floor, is retired.** yo's host-side clock is now `uptime_us`#95.
+  It counts microseconds, and RTTs print to 0.01 ms, as on Linux, so a LAN reply
+  shows its fraction. The kernel's own return value is still whole milliseconds; yo
+  uses it as a success signal and prints it in `--diag`. On a boot whose timer
+  calibration the kernel refused, the clock falls back to `uptime_ms`#40 and its
+  RTTs are whole milliseconds again.
+- **A SIGINT ends the interval sleep at once.** The sleep is a timed `epoll_wait`#21
+  on the signalfd (agnos 1.57.18 on). The update above says that an ordinary signal
+  wakes no kernel wait; it does wake this one, from agnos 1.57.17 on. The echo's own
+  wait still cannot be cut short from ring 3, so yo sees a SIGINT between probes and
+  in the interval sleep, never inside a reply wait.
+
+Costs 3 and 4, the synthesised reply and the nominal TTL, stand.

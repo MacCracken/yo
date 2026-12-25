@@ -19,20 +19,21 @@
 #
 # SIGNALS (0.8.0). agnos has no default action for any signal but 9 / 18 / 19
 # (agnos-userland-abi.md § 4.9): SIGINT is a pending bit, nothing more. It wakes no
-# kernel wait either: neither the echo's wait nor sleep_ms#41 returns early for it
-# (only a kill or a stop interrupts those). So the interrupt watch below sees a
-# SIGINT between probes and in the sliced interval sleep, never inside a reply
-# wait; that wait is bounded by -W instead. And no console key raises SIGINT on
+# kernel wait but one: neither the echo's wait nor sleep_ms#41 returns early for
+# it (only a kill or a stop interrupts those), while epoll_wait#21 on a signalfd
+# does. So the interrupt watch below sees a SIGINT between probes and in the
+# interval sleep, which waits in epoll_wait, never inside a reply wait; that wait
+# is bounded by -W instead. And no console key raises SIGINT on
 # agnos: Ctrl-C at the console reaches no one. The SIGINT comes from kill#16,
 # which only yo's parent, yo itself or init may send.
 #
 # THE UDP PATH (yo resolves hostnames via DNS): listener-id based + non-blocking,
 # identical shape to dig's agnos backend.
 #
-# Monotonic time + sleep use the cyrius >= 6.2.6 peer wrappers sys_uptime_ms() (#40)
-# / sys_sleep_ms() (#41). (0.5.3 called syscall(40)/(41) directly because chrono's
-# agnos clock/sleep were stale stubs; 6.2.6 bound chrono + added these wrappers —
-# see cyrius issue 2026-06-14-chrono-agnos-monotonic-sleep-stale-stubs.)
+# THE CLOCK is the stdlib's sys_clock_monotonic_ns (cyrius >= 6.7.22), read
+# through platform_now_us everywhere in this file: uptime_us#95 at microsecond
+# resolution, or uptime_ms#40 on a boot whose timer calibration the kernel
+# refused. Sleeps are sys_sleep_ms (#41).
 
 var _AG_O_RDONLY      = 0;
 var _AG_ICMP_FD       = 900;       # sentinel fd for the (socketless) ICMP path
@@ -55,6 +56,11 @@ var _ag_icmp_tx0 = 0;              # net_config#61 ICMP counters when the target
 var _ag_icmp_rx0 = 0;              #   so --diag reports what moved during this run
 var _ag_icmp_to0 = 0;              #   rather than totals since boot
 var _ag_icmp_rs0 = 0;
+var _ag_timed_wait = 0 - 1;        # a timed epoll_wait#21? -1 not probed yet, 0 no, 1 yes
+var _ag_epfd = 0 - 1;              # the epoll instance the interval sleep waits on, -1 = none
+var _ag_epev[2];                   # 16 B: one epoll_wait record (12 bytes)
+var _AG_EPOLL_ADD   = 1;           # epoll_ctl#20: watch an fd for input
+var _AG_EPOLL_CLEAR = 2;           # epoll_ctl#20: drop every watch of the instance
 
 # --- ICMP (one-shot icmp_echo bridge) ---
 
@@ -151,7 +157,7 @@ fn platform_random_u16(): i64 {
     if (sys_getrandom(&rb, 2, 0) == 2) {
         return ((load8(&rb) << 8) | load8(&rb + 1)) & 0xFFFF;
     }
-    return (sys_uptime_ms() * 7919) & 0xFFFF;
+    return platform_now_us() & 0xFFFF;
 }
 
 # Bind a UDP listener on a random port in 49152..65535 (udp_bind#51).
@@ -179,7 +185,7 @@ fn platform_udp_send_to(fd, packed_addr, port, pkt, pkt_len): i64 {
 # the wait continues (audit finding K; the layout is platform_peer_match's).
 # Polls at least once. Returns bytes, a kernel error, or -11 (-EAGAIN) on expiry.
 fn platform_udp_recv(fd, buf, maxlen): i64 {
-    var deadline = sys_uptime_ms() + _ag_udp_timeout_ms;
+    var deadline = platform_now_us() + _ag_udp_timeout_ms * 1000;
     var from[16];
     while (1) {
         store64(&from, 0);
@@ -189,7 +195,7 @@ fn platform_udp_recv(fd, buf, maxlen): i64 {
         if (n > 0) {
             if (platform_peer_match(&from, _ag_peer_ip, _ag_peer_port) == 1) { return n; }
         }
-        if (sys_uptime_ms() >= deadline) { return 0 - 11; }
+        if (platform_now_us() >= deadline) { return 0 - 11; }
         sys_sleep_ms(5);
     }
     return 0 - 11;
@@ -240,8 +246,9 @@ fn platform_read_file(path, buf, maxlen): i64 {
 # different things on two kernels does not belong in a source file.
 fn platform_dns_server(): i64 { return sys_net_dns_server(); }
 
-# Monotonic time, us — uptime_ms#40 × 1000, so 1 ms resolution.
-fn platform_now_us(): i64 { return sys_uptime_ms() * 1000; }
+# Microseconds on the kernel's monotonic clock (THE CLOCK, above). Only a
+# difference of two reads means anything.
+fn platform_now_us(): i64 { return sys_clock_monotonic_ns() / 1000; }
 
 # Sleep for ms milliseconds (sleep_ms#41).
 fn platform_sleep_ms(ms): i64 {
@@ -283,9 +290,9 @@ fn _ag_sigint_set(): i64 {
 
 # Watch for SIGINT: block it (sigprocmask#17), then open a signalfd#18 on it,
 # the shape agnos-userland-abi.md § 4.9 gives. The block changes no delivery
-# (SIGINT has no default action on agnos to suppress); it keeps a future
-# epoll_wait#21 from answering -4 for a signal this watch consumes. Returns the
-# signalfd, or -1, with the mask restored when the signalfd cannot be had.
+# (SIGINT has no default action on agnos to suppress); it keeps epoll_wait#21
+# from answering -4 for a signal this watch consumes. Returns the signalfd, or
+# -1, with the mask restored when the signalfd cannot be had.
 fn platform_install_interrupt_watch(): i64 {
     var set = _ag_sigint_set();
     if (sys_sigprocmask(SIG_BLOCK, set, 0) < 0) { return 0 - 1; }
@@ -294,14 +301,32 @@ fn platform_install_interrupt_watch(): i64 {
         sys_sigprocmask(SIG_UNBLOCK, set, 0);
         return 0 - 1;
     }
+    _ag_epoll_watch(fd);
     return fd;
 }
 
-# Undo platform_install_interrupt_watch: close the signalfd and unblock SIGINT.
+# Point the epoll instance at this target's signalfd, for the interval sleep.
+# Best effort: with no instance the sleep runs in slices. One instance serves the
+# whole run and is left to process exit, because agnos before 1.57.20 never
+# freed an instance's watch list, so one per target would lose 128 bytes of
+# kernel memory each time. ⚠ Nothing here may run on a kernel without the timed
+# wait (platform_timed_wait_available says why).
+fn _ag_epoll_watch(sigfd): i64 {
+    if (_ag_timed_wait < 0) { _ag_timed_wait = platform_timed_wait_available(sys_power_source()); }
+    if (_ag_timed_wait == 0) { return 0; }
+    if (_ag_epfd < 0) { _ag_epfd = sys_epoll_create(); }
+    if (_ag_epfd < 0) { return 0; }
+    sys_epoll_ctl(_ag_epfd, _AG_EPOLL_ADD, sigfd);
+    return 0;
+}
+
+# Undo platform_install_interrupt_watch: drop the epoll watch, close the signalfd
+# and unblock SIGINT.
 # A SIGINT that lands after this stays pending, and the next target's watch
 # reads it at its first check, so it still stops the run there.
 fn platform_remove_interrupt_watch(sigfd): i64 {
     if (sigfd < 0) { return 0; }
+    if (_ag_epfd >= 0) { sys_epoll_ctl(_ag_epfd, _AG_EPOLL_CLEAR, 0); }
     sys_close(sigfd);
     sys_sigprocmask(SIG_UNBLOCK, _ag_sigint_set(), 0);
     return 0;
@@ -324,24 +349,30 @@ fn platform_check_interrupted(fd): i64 {
 fn platform_wait_readable(fd, sigfd, timeout_ms): i64 { return 1; }
 
 # Sleep for ms milliseconds unless SIGINT arrives first: 1 when interrupted
-# (the signal is consumed), else 0. A signal wakes no sleep_ms#41 on agnos, so
-# the sleep runs in slices of at most PLATFORM_SLEEP_SLICE_MS against an
-# absolute deadline, checking the signalfd before each slice and once more at
-# the end. A SIGINT is therefore seen within one slice plus a timer tick, and
-# the slices do not add up to more than the interval. Without a watch
-# (sigfd < 0) it is a plain sleep.
+# (the signal is consumed), else 0. It is one epoll_wait#21 on the signalfd,
+# timed to an absolute deadline, so a SIGINT ends it at once. Where that wait is
+# not to be had (a kernel before agnos 1.57.18, or no epoll instance) it runs in
+# sleep_ms#41 slices of at most PLATFORM_SLEEP_SLICE_MS and looks at the signalfd
+# between them, so a SIGINT is seen within one slice plus a timer tick. Without a
+# watch (sigfd < 0) it is a plain sleep.
 fn platform_sleep_interruptible(sigfd, ms): i64 {
     if (ms <= 0) { return platform_check_interrupted(sigfd); }
     if (sigfd < 0) { platform_sleep_ms(ms); return 0; }
-    var deadline = sys_uptime_ms() + ms;
+    var deadline = platform_now_us() + ms * 1000;
     while (1) {
         if (platform_check_interrupted(sigfd) == 1) { return 1; }
-        var left = deadline - sys_uptime_ms();
+        var left = _ag_ms_until(deadline);
         if (left <= 0) { return 0; }
-        sys_sleep_ms(platform_sleep_slice_ms(left));
+        var rc = 0 - 1;
+        if (_ag_epfd >= 0) { rc = sys_epoll_wait(_ag_epfd, &_ag_epev, 1, left); }
+        var rest = platform_sleep_rest_ms(rc, _ag_ms_until(deadline));
+        if (rest > 0) { sys_sleep_ms(rest); }
     }
     return 0;
 }
+
+# Whole milliseconds, rounded up, until `deadline_us` on platform_now_us.
+fn _ag_ms_until(deadline_us): i64 { return (deadline_us - platform_now_us() + 999) / 1000; }
 
 # --- first-fail diagnostics (--diag) ----------------------------------
 #

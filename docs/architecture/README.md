@@ -8,4 +8,4 @@ Not decisions (those live in [`../adr/`](../adr/)) and not guides (those live in
 
 | Note | Invariant |
 |---|---|
-| [001](001-reply-acceptance-invariants.md) — Reply-acceptance invariants | yo accepts an echo reply on **type alone** — it does not match on ident and does not verify the received checksum in the probe path, even though `src/icmp.cyr` defines `icmp_ident()` and `icmp_verify()`. Each backend has a different reason, and the SOCK_RAW fallback is the weak case. |
+| [001](001-reply-acceptance-invariants.md) — Reply-acceptance invariants | yo takes a frame for its reply when the type and the sequence number match. On raw sockets it also compares the ident, and on IPv4 raw sockets it verifies the checksum, because nothing has done so before; elsewhere on Linux the kernel does these checks first. On AGNOS yo builds the "reply" from its own stored request, so its checks pass there and prove nothing about the wire. The note says why, path by path. |
